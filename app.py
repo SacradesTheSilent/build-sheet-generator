@@ -35,12 +35,92 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
 PWR_LOGIN_URL = "https://pwr.dominos.com/PWR/Login.aspx"
 PWR_REPORT_URL = "https://pwr.dominos.com/PWR/MobileJS/MobileKeys.aspx?RPT=4&RGID=2"
+
+GITHUB_REPO = "SacradesTheSilent/build-sheet-generator"
+
+
+def _parse_version(v):
+    """Parse 'v2.1.1' or '2.1.1' into (2, 1, 1) tuple for comparison."""
+    v = v.lstrip("v").strip()
+    try:
+        return tuple(int(x) for x in v.split(".")[:3])
+    except (ValueError, AttributeError):
+        return (0, 0, 0)
+
+
+def check_for_update():
+    """Check GitHub Releases for a newer version. Returns (download_url, new_version) or None."""
+    if not getattr(sys, "frozen", False):
+        return None  # Only check when running as exe
+    try:
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+        req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": APP_NAME})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+        latest_tag = data.get("tag_name", "")
+        if _parse_version(latest_tag) <= _parse_version(APP_VERSION):
+            return None
+        # Find the .exe asset
+        for asset in data.get("assets", []):
+            if asset["name"].endswith(".exe"):
+                return asset["browser_download_url"], latest_tag
+    except Exception:
+        pass  # Network error, rate limit, etc. — silently skip
+    return None
+
+
+def prompt_and_update(download_url, new_version):
+    """Ask user to update. If yes, download to temp, replace self, restart."""
+    import tempfile
+    import shutil
+
+    print(f"\n  Update available: {APP_VERSION} → {new_version}")
+    try:
+        answer = input("  Install now? (Y/n): ").strip().lower()
+    except (EOFError, OSError):
+        return  # Non-interactive, skip
+    if answer and answer not in ("y", "yes"):
+        print("  Skipped. You can update later by re-launching.")
+        return
+
+    print(f"  Downloading {new_version}...")
+    tmp_path = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_update.exe")
+    try:
+        req = urllib.request.Request(download_url, headers={"User-Agent": APP_NAME})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            with open(tmp_path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+    except Exception as e:
+        print(f"  Download failed: {e}")
+        return
+
+    # Replace current exe and restart
+    current_exe = sys.executable
+    backup = current_exe + ".old"
+    try:
+        if os.path.exists(backup):
+            os.remove(backup)
+        os.rename(current_exe, backup)
+        shutil.move(tmp_path, current_exe)
+        print(f"  Updated to {new_version}. Restarting...")
+        subprocess.Popen([current_exe], creationflags=0x00000008)  # DETACHED_PROCESS
+        sys.exit(0)
+    except Exception as e:
+        print(f"  Update failed: {e}")
+        # Try to restore backup
+        if os.path.exists(backup) and not os.path.exists(current_exe):
+            os.rename(backup, current_exe)
+            print("  Restored previous version.")
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1230,11 @@ def main():
     print("=" * 50)
     print(f"  Build Sheet Generator v{APP_VERSION}")
     print("=" * 50)
+
+    # Check for updates (only when frozen as exe)
+    update_info = check_for_update()
+    if update_info:
+        prompt_and_update(*update_info)
 
     if existing_instance(port):
         print("  Already running. Opening it in your browser.")
