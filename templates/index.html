@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Build Sheet Generator</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #1a1d27; --border: #2a2d3a; --text: #e4e4e7; --muted: #9ca3af;
+    --accent: #3b82f6; --accent-hover: #2563eb; --green: #22c55e; --yellow: #eab308; --red: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; justify-content: center; padding: 2rem 1rem;
+  }
+  .container { max-width: 560px; width: 100%; }
+  h1 { font-size: 1.5rem; font-weight: 700; margin-bottom: 0.25rem; }
+  .subtitle { color: var(--muted); font-size: 0.875rem; margin-bottom: 2rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 1.5rem; margin-bottom: 1rem; }
+  label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--muted); margin-bottom: 0.35rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  input, select {
+    width: 100%; padding: 0.65rem 0.85rem; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); font-size: 0.95rem; margin-bottom: 1rem; outline: none; transition: border-color 0.15s;
+  }
+  input:focus { border-color: var(--accent); }
+  input::placeholder { color: #555; }
+  input[type="date"] { color-scheme: dark; }
+  .row { display: flex; gap: 1rem; }
+  .row > div { flex: 1; }
+  button {
+    width: 100%; padding: 0.75rem; background: var(--accent); color: white; border: none; border-radius: 8px;
+    font-size: 1rem; font-weight: 600; cursor: pointer; transition: background 0.15s;
+  }
+  button:hover { background: var(--accent-hover); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .pw-wrap { position: relative; margin-bottom: 1rem; }
+  .pw-wrap input { margin-bottom: 0; padding-right: 4rem; }
+  .pw-toggle {
+    position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: auto;
+    padding: 0.3rem 0.6rem; background: var(--border); color: var(--muted); font-size: 0.75rem; border-radius: 6px;
+  }
+  .pw-toggle:hover { background: #363a4a; }
+  .check { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; text-transform: none; font-size: 0.9rem; margin-bottom: 0; color: var(--text); }
+  .check input { width: auto; margin-bottom: 0; }
+  .hint { font-size: 0.75rem; color: var(--muted); margin-top: -0.75rem; margin-bottom: 1rem; line-height: 1.4; }
+  .preview { font-size: 0.8rem; color: var(--muted); background: var(--bg); border-radius: 8px; padding: 0.75rem; margin-bottom: 1rem; line-height: 1.6; }
+  .preview b { color: var(--text); font-weight: 600; }
+  .preview .warn { color: var(--yellow); }
+  .preview .tonight { color: var(--green); font-weight: 600; }
+  .preview .dim { opacity: 0.6; }
+  .field-error { color: var(--red); font-size: 0.8rem; margin: -0.5rem 0 1rem; display: none; }
+  .status-bar { margin-top: 1rem; padding: 1rem; border-radius: 8px; font-size: 0.875rem; display: none; }
+  .status-bar.running { display: block; background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.3); }
+  .status-bar.done { display: block; background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.3); }
+  .status-bar.error { display: block; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.3); }
+  .progress-text { margin-bottom: 0.5rem; }
+  .progress-bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+  .progress-fill { height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width 0.3s; }
+  .warnings { margin-top: 0.75rem; font-size: 0.8rem; color: var(--yellow); line-height: 1.5; }
+  .results-list { margin-top: 1rem; }
+  .result-item { padding: 0.75rem; background: var(--bg); border-radius: 8px; margin-bottom: 0.5rem; }
+  .result-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+  .result-store { font-weight: 600; }
+  .result-missing { font-size: 0.75rem; color: var(--yellow); margin-top: 0.35rem; }
+  .result-notes { font-size: 0.75rem; color: var(--yellow); margin-top: 0.35rem; }
+  details.result-errors { font-size: 0.75rem; color: var(--red); margin-top: 0.35rem; }
+  details.result-errors summary { cursor: pointer; }
+  details.result-errors ul { margin: 0.35rem 0 0 1.1rem; line-height: 1.5; }
+  .download-btn {
+    padding: 0.4rem 0.8rem; background: var(--green); color: white; border-radius: 6px;
+    font-size: 0.8rem; font-weight: 600; text-decoration: none; white-space: nowrap;
+  }
+  .download-btn:hover { opacity: 0.9; }
+  .footer { text-align: center; font-size: 0.7rem; color: var(--muted); margin-top: 1.5rem; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Build Sheet Generator</h1>
+  <p class="subtitle">Generate weekly inventory build sheets from PWR data</p>
+
+  <div class="card">
+    <label for="username">PWR Username</label>
+    <input type="text" id="username" placeholder="Your PWR username" autocomplete="username">
+
+    <label for="password">PWR Password</label>
+    <div class="pw-wrap">
+      <input type="password" id="password" placeholder="Your PWR password" autocomplete="current-password">
+      <button type="button" class="pw-toggle" id="pwToggle">Show</button>
+    </div>
+
+    <label for="stores">Store Numbers</label>
+    <input type="text" id="stores" placeholder="e.g. 1234, 5678">
+    <p class="hint">Separate multiple stores with commas or spaces</p>
+
+    <div class="row">
+      <div>
+        <label for="sunday_date">Week of (Sunday) <span id="autoLabel" style="color:var(--green);font-weight:400;text-transform:none"></span></label>
+        <input type="date" id="sunday_date">
+      </div>
+      <div style="display:flex;align-items:center;padding-top:0.6rem">
+        <label class="check"><input type="checkbox" id="boostToggle"> Boost Week</label>
+      </div>
+    </div>
+    <p class="hint" id="truckHint" style="display:none;margin-top:-0.5rem"></p>
+    <div class="field-error" id="sundayError"></div>
+
+    <div id="boostDates" style="display:none">
+      <div class="row">
+        <div>
+          <label for="boost_monday">Last boost started (Mon)</label>
+          <input type="date" id="boost_monday">
+        </div>
+        <div>
+          <label for="new_boost_monday">New boost starts (Mon)</label>
+          <input type="date" id="new_boost_monday">
+        </div>
+      </div>
+      <p class="hint">Days inside the new boost use the matching day of the last boost. Other days use last week. Both dates are remembered.</p>
+      <div class="field-error" id="boostError"></div>
+    </div>
+
+    <div class="preview" id="preview"></div>
+
+    <button id="generateBtn">Generate Build Sheets</button>
+  </div>
+
+  <div id="statusBar" class="status-bar">
+    <div class="progress-text" id="progressText"></div>
+    <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="warnings" id="warnings"></div>
+    <div id="resultsList" class="results-list"></div>
+  </div>
+
+  <div class="footer">
+    Runs only on this computer. Your password is sent to PWR and nowhere else.<br>
+    PDFs save to <span id="outputDir">Documents\BuildSheets</span> &middot; v{{ version }}
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pollTimer = null;
+let autoSundayISO = null;
+
+// ---------- date helpers (local dates, no timezone surprises) ----------
+function parseISO(s) { if (!s) return null; const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function toISO(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function md(d) { return `${d.getMonth() + 1}/${d.getDate()}`; }
+function thisSunday() { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate() - t.getDay()); }
+
+function showFieldError(id, msg) { const el = $(id); el.textContent = msg || ''; el.style.display = msg ? 'block' : 'none'; }
+
+function validateDates() {
+  let ok = true;
+  const target = parseISO($('sunday_date').value);
+  if (!target) { showFieldError('sundayError', 'Pick the Sunday of the week you are ordering for.'); ok = false; }
+  else if (target.getDay() !== 0) { showFieldError('sundayError', `${md(target)} is not a Sunday.`); ok = false; }
+  else showFieldError('sundayError', '');
+
+  if ($('boostToggle').checked) {
+    const last = parseISO($('boost_monday').value), next = parseISO($('new_boost_monday').value);
+    let msg = '';
+    if (!last || !next) msg = 'Pick the Monday the last boost started and the Monday the new boost starts.';
+    else if (last.getDay() !== 1) msg = `${md(last)} is not a Monday.`;
+    else if (next.getDay() !== 1) msg = `${md(next)} is not a Monday.`;
+    else if (last >= next) msg = 'The last boost has to start before the new boost.';
+    showFieldError('boostError', msg);
+    if (msg) ok = false;
+  } else showFieldError('boostError', '');
+  return ok;
+}
+
+function planInputs() {
+  const isBoost = $('boostToggle').checked;
+  return {
+    sunday_date: $('sunday_date').value,
+    mode: isBoost ? 'boost' : 'normal',
+    boost_monday: isBoost ? $('boost_monday').value : null,
+    new_boost_monday: isBoost ? $('new_boost_monday').value : null,
+  };
+}
+
+// The preview comes from the app itself, so it always matches what the sheet will use.
+let previewSeq = 0;
+async function renderPreview() {
+  const box = $('preview');
+  if (!validateDates()) { box.replaceChildren(); box.style.display = 'none'; return; }
+  const seq = ++previewSeq;
+  let data;
+  try {
+    const resp = await fetch('/api/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(planInputs()),
+    });
+    data = await resp.json();
+  } catch (e) { return; }
+  if (seq !== previewSeq) return;   // a newer change already started
+  box.replaceChildren();
+  box.style.display = 'block';
+  if (data.error) { const w = el('div', 'warn', data.error); box.appendChild(w); return; }
+  box.appendChild(el('div', null, $('boostToggle').checked ? 'Using boost + last week history:' : 'Using last week’s history:'));
+  const anyTonight = data.columns.some(c => c.tonight);
+  for (const c of data.columns) {
+    const line = el('div', anyTonight && !c.tonight ? 'dim' : null);
+    line.appendChild(el('b', null, `${c.label} (${c.covers}): `));
+    line.appendChild(document.createTextNode(`based on ${c.based_on}`));
+    if (c.tonight) line.appendChild(el('span', 'tonight', '  ← tonight'));
+    if (c.partial) line.appendChild(el('span', 'warn', ' (not finished yet, numbers will be low)'));
+    box.appendChild(line);
+  }
+  for (const w of data.warnings.filter(w => !w.includes('isn’t finished') && !w.includes("isn't finished"))) {
+    box.appendChild(el('div', 'warn', w));
+  }
+}
+
+function setAutoLabel(on, night, delivery) {
+  $('autoLabel').textContent = on ? '(auto)' : '';
+  $('truckHint').style.display = on && night ? 'block' : 'none';
+  if (on && night) $('truckHint').textContent = `${night} order → ${delivery} delivery`;
+}
+
+// ---------- form ----------
+function toggleBoost() { $('boostDates').style.display = $('boostToggle').checked ? 'block' : 'none'; remember(); renderPreview(); }
+
+function togglePw() {
+  const pw = $('password');
+  const show = pw.type === 'password';
+  pw.type = show ? 'text' : 'password';
+  $('pwToggle').textContent = show ? 'Hide' : 'Show';
+}
+
+function remember() {
+  try {
+    localStorage.setItem('bsg_username', $('username').value.trim());
+    localStorage.setItem('bsg_stores', $('stores').value.trim());
+    localStorage.setItem('bsg_boost', $('boostToggle').checked ? '1' : '');
+    localStorage.setItem('bsg_boost_last', $('boost_monday').value);
+    localStorage.setItem('bsg_boost_new', $('new_boost_monday').value);
+  } catch (e) { /* storage unavailable, ignore */ }
+}
+
+function restore() {
+  try {
+    $('username').value = localStorage.getItem('bsg_username') || '';
+    $('stores').value = localStorage.getItem('bsg_stores') || '';
+    $('boost_monday').value = localStorage.getItem('bsg_boost_last') || '';
+    $('new_boost_monday').value = localStorage.getItem('bsg_boost_new') || '';
+    // Keep Boost ticked through the week after the boost, so "last week" skips the boost days.
+    const next = parseISO($('new_boost_monday').value);
+    const stillBoost = next && (new Date() - next) / 86400000 < 14;
+    $('boostToggle').checked = !!(localStorage.getItem('bsg_boost') && stillBoost);
+  } catch (e) { /* ignore */ }
+  $('boostDates').style.display = $('boostToggle').checked ? 'block' : 'none';
+}
+
+function setRunning(running) {
+  $('generateBtn').disabled = running;
+  $('generateBtn').textContent = running ? 'Working...' : 'Generate Build Sheets';
+}
+
+async function startJob() {
+  const username = $('username').value.trim();
+  const password = $('password').value;     // not trimmed on purpose
+  const stores = $('stores').value.trim();
+
+  if (!username || !password || !stores) { showError('Fill in username, password and store numbers.'); return; }
+  if (!validateDates()) return;
+
+  remember();
+  setRunning(true);
+  $('statusBar').className = 'status-bar running';
+  $('progressText').textContent = 'Starting...';
+  $('progressFill').style.width = '0%';
+  $('warnings').replaceChildren();
+  $('resultsList').replaceChildren();
+
+  try {
+    const resp = await fetch('/api/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password, stores, ...planInputs() }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) { showError(data.error || 'Could not start.'); return; }
+    clearInterval(pollTimer);
+    pollTimer = setInterval(pollStatus, 1000);
+  } catch (e) {
+    showError('Could not reach the app. Is the black Build Sheet Generator window still open?');
+  }
+}
+
+let pollFailures = 0;
+async function pollStatus() {
+  let data;
+  try {
+    const resp = await fetch('/api/status');
+    data = await resp.json();
+    pollFailures = 0;
+  } catch (e) {
+    if (++pollFailures >= 5) { clearInterval(pollTimer); showError('Lost connection to the app. Was the black window closed?'); }
+    return;
+  }
+
+  $('progressText').textContent = data.progress || '';
+  if (data.stores_total > 0) $('progressFill').style.width = Math.round((data.stores_done / data.stores_total) * 100) + '%';
+  renderWarnings(data.warnings || []);
+  renderResults(data.results || []);
+
+  if (data.status === 'done') {
+    clearInterval(pollTimer);
+    setRunning(false);
+    $('statusBar').className = 'status-bar done';
+  } else if (data.status === 'error') {
+    clearInterval(pollTimer);
+    showError(data.error || 'Unknown error');
+  }
+}
+
+function renderWarnings(list) {
+  const box = $('warnings');
+  box.replaceChildren();
+  for (const w of list) { const d = document.createElement('div'); d.textContent = w; box.appendChild(d); }
+}
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function renderResults(results) {
+  const list = $('resultsList');
+  list.replaceChildren();
+  for (const r of results) {
+    const item = el('div', 'result-item');
+    const head = el('div', 'result-head');
+    head.appendChild(el('div', 'result-store', `Store ${r.store}`));
+    if (r.filename) {
+      const a = el('a', 'download-btn', 'Open PDF');
+      a.href = `/api/download/${encodeURIComponent(r.filename)}`;
+      a.target = '_blank';
+      head.appendChild(a);
+    }
+    item.appendChild(head);
+
+    if (r.missing_items && r.missing_items.length) {
+      item.appendChild(el('div', 'result-missing', `Not found in PWR: ${r.missing_items.join(', ')}`));
+    }
+    for (const n of (r.notes || [])) item.appendChild(el('div', 'result-notes', n));
+    if (r.errors && r.errors.length) {
+      const det = el('details', 'result-errors');
+      det.appendChild(el('summary', null, `${r.errors.length} problem${r.errors.length > 1 ? 's' : ''} pulling data (click to see)`));
+      const ul = el('ul');
+      for (const e of r.errors) ul.appendChild(el('li', null, e));
+      det.appendChild(ul);
+      item.appendChild(det);
+    }
+    list.appendChild(item);
+  }
+}
+
+function showError(msg) {
+  $('statusBar').className = 'status-bar error';
+  $('progressText').textContent = msg;
+  $('progressFill').style.width = '0%';
+  setRunning(false);
+}
+
+// ---------- init ----------
+async function init() {
+  restore();
+  let cfg = {};
+  try {
+    cfg = await (await fetch('/api/config')).json();
+    if (cfg.output_dir) $('outputDir').textContent = cfg.output_dir;
+    if (cfg.settings_problems && cfg.settings_problems.length) {
+      $('statusBar').className = 'status-bar error';
+      $('progressText').textContent = 'settings.json problem: ' + cfg.settings_problems.join(' | ');
+    }
+  } catch (e) { /* use defaults */ }
+  autoSundayISO = cfg.auto_sunday || toISO(thisSunday());
+  $('sunday_date').value = autoSundayISO;
+  setAutoLabel(true, cfg.auto_order_night, cfg.auto_delivery_day);
+  renderPreview();
+
+  $('pwToggle').addEventListener('click', togglePw);
+  $('boostToggle').addEventListener('change', toggleBoost);
+  $('sunday_date').addEventListener('change', () => {
+    const isAuto = $('sunday_date').value === autoSundayISO;
+    setAutoLabel(isAuto, cfg.auto_order_night, cfg.auto_delivery_day);
+    renderPreview();
+  });
+  for (const id of ['boost_monday', 'new_boost_monday']) {
+    $(id).addEventListener('change', () => { remember(); renderPreview(); });
+  }
+  $('generateBtn').addEventListener('click', startJob);
+  $('password').addEventListener('keydown', (e) => { if (e.key === 'Enter') startJob(); });
+
+  // Pick up a job that's still running if the page was refreshed.
+  try {
+    const s = await (await fetch('/api/status')).json();
+    if (s.status === 'running') { setRunning(true); $('statusBar').className = 'status-bar running'; pollTimer = setInterval(pollStatus, 1000); }
+  } catch (e) { /* ignore */ }
+}
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,1180 @@
+"""Domino's Build Sheet Generator - local web app.
+
+Supervisors enter their PWR login and store numbers in a browser page on
+their own PC. The app pulls last week's (or a boost week's) Ideal Usage and
+sales from PWR and turns them into printable PDF build sheets.
+
+The web page is only reachable from this PC (127.0.0.1).
+"""
+import copy
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+# When frozen, PyInstaller's Playwright support can point the browser search
+# at the temporary extraction folder (PLAYWRIGHT_BROWSERS_PATH=0), which is
+# wiped on exit. Always use the normal per-user folder instead, which is
+# where "playwright install chromium" puts it:
+#   %LOCALAPPDATA%\ms-playwright
+if getattr(sys, "frozen", False):
+    _pw_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    if _pw_path in ("", "0"):
+        _local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(Path(_local) / "ms-playwright")
+
+from flask import Flask, jsonify, render_template, request, send_from_directory
+
+APP_NAME = "BuildSheetGenerator"
+APP_VERSION = "2.1.1"
+HOST = "127.0.0.1"
+DEFAULT_PORT = 5000
+
+PWR_LOGIN_URL = "https://pwr.dominos.com/PWR/Login.aspx"
+PWR_REPORT_URL = "https://pwr.dominos.com/PWR/MobileJS/MobileKeys.aspx?RPT=4&RGID=2"
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+def resource_path(relative):
+    """Path to a bundled file (works both from source and inside the exe)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / relative
+
+
+OUTPUT_DIR = Path.home() / "Documents" / "BuildSheets"
+SETTINGS_PATH = OUTPUT_DIR / "settings.json"
+FILENAME_RE = re.compile(r"^\d{1,6}_\d{8}(_(sun|tue|thu))?\.pdf$")
+STORE_RE = re.compile(r"^\d{3,6}$")
+
+app = Flask(
+    __name__,
+    template_folder=str(resource_path("templates")),
+    static_folder=str(resource_path("static")),
+)
+
+
+# ---------------------------------------------------------------------------
+# Settings (editable by the user in Documents\BuildSheets\settings.json)
+# ---------------------------------------------------------------------------
+# Order windows are day offsets from the week's Sunday, both ends inclusive.
+# Rule: each order covers from its truck day through the day the truck
+# AFTER the next one arrives.
+#   Sunday order   -> Sun (0) .. Thu (4)
+#   Tuesday order  -> Tue (2) .. Sun (7)
+#   Thursday order -> Thu (4) .. Tue (9)
+DEFAULT_SETTINGS = {
+    "_help": (
+        "order_windows: [first_day, last_day] counted from Sunday = 0 "
+        "(both days included; 7 = next Sunday). "
+        "items: [name on sheet, PWR code, units per case, 'whole' or 'half']. "
+        "Delete this file to restore defaults."
+    ),
+    "order_windows": {
+        "sunday": [1, 4],
+        "tuesday": [3, 7],
+        "thursday": [5, 9],
+    },
+    "items": [
+        ["LG", "14SCRDO", 8, "whole"],
+        ["MD", "12SCRDO", 11, "whole"],
+        ["SM", "10SCRDO", 1, "half"],
+        ["BP", "12PANCR", 9, "whole"],
+        ["Cheese", "CHEESE", 15, "half"],
+        ["Sauce", "SAUCEBA", 6, "half"],
+        ["Pep", "PEPPERO", 25, "half"],
+        ["Prov", "PROVOLON", 15, "half"],
+        ["Philly", "PHLSTK", 6, "half"],
+        ["Grilled Chicken", "GRILCHIK", 8, "half"],
+        ["Sausage", "ITALSAU", 20, "half"],
+        ["Ham", "HAM", 10, "half"],
+        ["Onion", "ONIONS", 1, "half"],
+        ["Green Pep", "GRNPEPP", 1, "half"],
+        ["Mushroom", "MUSHROO", 5, "half"],
+        ["Spinach", "SPINACH", 1, "half"],
+        ["12in Box", "12PIZBO", 100, "whole"],
+        ["14in Box", "14PIZBO", 50, "whole"],
+        ["Black Box", "12PANBO", 100, "whole"],
+        ["ALF", "ALFRED", 4, "half"],
+        ["Bacon", "BACON", 10, "half"],
+        ["Beef", "BEEF", 10, "half"],
+        ["String Cheese", "STRNGCHS", 15, "half"],
+    ],
+}
+
+WINDOW_KEYS = ["sunday", "tuesday", "thursday"]
+WINDOW_LABELS = {"sunday": "Sunday Order", "tuesday": "Tuesday Order", "thursday": "Thursday Order"}
+WINDOW_SHORT = {"sunday": "sun", "tuesday": "tue", "thursday": "thu"}
+DELIVERY_DAYS = {"sunday": "Tuesday", "tuesday": "Thursday", "thursday": "Saturday"}
+# Order nights can run a little past midnight; until this hour the app still
+# treats it as the previous day.
+LATE_NIGHT_CUTOFF_HOURS = 3
+
+
+def _validate_settings(raw):
+    """Return (settings, problems). Bad sections fall back to defaults."""
+    problems = []
+    settings = copy.deepcopy(DEFAULT_SETTINGS)
+
+    windows = raw.get("order_windows")
+    if windows is not None:
+        try:
+            parsed = {}
+            for key in WINDOW_KEYS:
+                start, end = (int(v) for v in windows[key])
+                if not (0 <= start <= end <= 13):
+                    raise ValueError(f"{key} days must be 0-13 with first <= last")
+                parsed[key] = [start, end]
+            settings["order_windows"] = parsed
+        except Exception as e:
+            problems.append(f"order_windows ignored ({e}); using defaults")
+
+    items = raw.get("items")
+    if items is not None:
+        try:
+            parsed = []
+            for row in items:
+                name, code, units, mode = row
+                units = float(units)
+                if units <= 0 or mode not in ("whole", "half") or not str(code).strip():
+                    raise ValueError(f"bad item row {row}")
+                parsed.append([str(name), str(code).strip().upper(), units, mode])
+            if not parsed:
+                raise ValueError("item list is empty")
+            settings["items"] = parsed
+        except Exception as e:
+            problems.append(f"items ignored ({e}); using defaults")
+
+    return settings, problems
+
+
+def load_settings():
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if not SETTINGS_PATH.exists():
+        try:
+            SETTINGS_PATH.write_text(json.dumps(DEFAULT_SETTINGS, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        return copy.deepcopy(DEFAULT_SETTINGS), []
+    try:
+        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        return copy.deepcopy(DEFAULT_SETTINGS), [f"settings.json could not be read ({e}); using defaults"]
+    return _validate_settings(raw)
+
+
+# ---------------------------------------------------------------------------
+# Dates
+# ---------------------------------------------------------------------------
+def get_order_windows(sunday, windows_cfg):
+    """{key: (start_date, end_date)} for the week starting on `sunday`."""
+    return {
+        key: (sunday + timedelta(days=windows_cfg[key][0]), sunday + timedelta(days=windows_cfg[key][1]))
+        for key in WINDOW_KEYS
+    }
+
+
+def _in_week(d, monday):
+    return monday is not None and monday <= d <= monday + timedelta(days=6)
+
+
+def history_day(d, mode, past_boost_monday=None, new_boost_monday=None):
+    """Which past day supplies the numbers for day `d`, and whether it's a boost day.
+
+    Normal: the same weekday last week.
+    Boost: days inside the new boost week use the matching day of the past
+    boost week (boost Monday from boost Monday, ...). Days outside it use the
+    same weekday last week, stepping back further if that would land inside
+    either boost week."""
+    if mode == "boost" and _in_week(d, new_boost_monday):
+        return past_boost_monday + (d - new_boost_monday), "boost"
+    src = d - timedelta(days=7)
+    if mode == "boost":
+        while _in_week(src, new_boost_monday) or _in_week(src, past_boost_monday):
+            src -= timedelta(days=7)
+    return src, "normal"
+
+
+def history_segments(window_start, window_end, mode, past_boost_monday=None, new_boost_monday=None):
+    """Group the window's days into contiguous history ranges.
+
+    Returns [{"start", "end", "kind", "covers_start", "covers_end"}, ...]."""
+    segments = []
+    d = window_start
+    while d <= window_end:
+        src, kind = history_day(d, mode, past_boost_monday, new_boost_monday)
+        last = segments[-1] if segments else None
+        if last and last["kind"] == kind and last["end"] + timedelta(days=1) == src:
+            last["end"] = src
+            last["covers_end"] = d
+        else:
+            segments.append({"start": src, "end": src, "kind": kind, "covers_start": d, "covers_end": d})
+        d += timedelta(days=1)
+    return segments
+
+
+def build_plan(target_sunday, windows_cfg, mode, past_boost_monday=None, new_boost_monday=None):
+    """{key: {"covers": (start, end), "segments": [...]}} for each order column."""
+    if mode == "boost" and (past_boost_monday is None or new_boost_monday is None):
+        raise ValueError("Boost mode needs both boost Mondays")
+    plan = {}
+    for key, (start, end) in get_order_windows(target_sunday, windows_cfg).items():
+        plan[key] = {
+            "covers": (start, end),
+            "segments": history_segments(start, end, mode, past_boost_monday, new_boost_monday),
+        }
+    return plan
+
+
+def describe_segments(segments):
+    parts = []
+    for s in segments:
+        rng = fmt_md(s["start"]) if s["start"] == s["end"] else f"{fmt_md(s['start'])}-{fmt_md(s['end'])}"
+        parts.append(f"boost {rng}" if s["kind"] == "boost" else rng)
+    return " + ".join(parts)
+
+
+def partial_columns(plan, today):
+    """Columns whose history isn't finished yet (last history day is today or later)."""
+    return [key for key in WINDOW_KEYS if any(s["end"] >= today for s in plan[key]["segments"])]
+
+
+def plan_warnings(plan, today, tonight=None, mode="normal", new_boost_monday=None):
+    """Warnings worth showing. When tonight's order is known, only its column counts."""
+    warnings = []
+    keys = [tonight] if tonight else WINDOW_KEYS
+    for key in partial_columns(plan, today):
+        if key in keys:
+            warnings.append(
+                f"{WINDOW_LABELS[key]}: history ({describe_segments(plan[key]['segments'])}) isn't finished yet, "
+                f"so its numbers will be low."
+            )
+    # Boost dates matter from the week before the boost through the week after it.
+    first = min(plan[k]["covers"][0] for k in WINDOW_KEYS)
+    last = max(plan[k]["covers"][1] for k in WINDOW_KEYS)
+    if mode == "boost" and (last < new_boost_monday - timedelta(days=7)
+                            or first > new_boost_monday + timedelta(days=13)):
+        warnings.append(
+            f"None of this week's orders fall in the boost starting {fmt_md(new_boost_monday)}. "
+            f"Check the boost dates."
+        )
+    return warnings
+
+
+def fmt_md(d):
+    return f"{d.month}/{d.day}"
+
+
+def fmt_mdy(d):
+    return f"{d.month}/{d.day}/{d.year}"
+
+
+# ---------------------------------------------------------------------------
+# Parsing PWR page text (pure functions, unit-testable)
+# ---------------------------------------------------------------------------
+NAV_WORDS = {
+    "PWR", "Log Off", "REAL TIME▾", "KEYS▾", "Inventory", "GLOBALCARE▾", "CUST CARE▾",
+    "QUALITY▾", "MKTG/PROF▾", "ANALYTICS▾", "LOYALTY▾", "TIGER▾", "SCC▾", "TRAINING▾",
+    "ADMIN▾", "FAVORITES▾",
+}
+DEFAULT_IDEAL_INDEX = 8  # Description=0, Type, StoreCt, AvI$, AvI%, CostActual, CostIdeal, ActualUsage, IdealUsage=8
+
+
+def parse_num(s):
+    if s is None:
+        return None
+    s = str(s).strip()
+    if not s or s in ("-", "--"):
+        return None
+    negative = s.startswith("(") and s.endswith(")")
+    if negative:
+        s = s[1:-1]
+    s = s.replace("$", "").replace(",", "").replace("%", "").strip()
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return -val if negative else val
+
+
+def split_cells(line):
+    """Split a tab-separated row KEEPING empty cells, so columns never shift.
+
+    Only empty cells at the very start/end of the row are dropped."""
+    cells = [c.strip() for c in line.rstrip("\r\n").split("\t")]
+    while cells and not cells[0]:
+        cells.pop(0)
+    while cells and not cells[-1]:
+        cells.pop()
+    return cells
+
+
+def find_store_sales(text, store_number):
+    """Sales value from the RPT=4 table row whose FIRST cell is this store."""
+    store_re = re.compile(rf"^(?:store[-\s]*)?0*{re.escape(store_number)}(?!\d)", re.IGNORECASE)
+    for line in text.split("\n"):
+        if "\t" not in line:
+            continue
+        cells = split_cells(line)
+        if not cells or not store_re.match(cells[0]):
+            continue
+        for cell in cells[1:]:
+            if cell:
+                return parse_num(cell)
+        return None
+    return None
+
+
+def parse_inventory(text, meta=None):
+    """Return (ideal_usage_by_code, notes) from the RPT=102 'All Food Items' text.
+
+    The Ideal Usage column is located from the header row when possible;
+    otherwise the known default position is used and any row where that
+    position is ambiguous is reported in notes instead of silently guessed."""
+    items = {}
+    notes = []
+    ideal_idx = DEFAULT_IDEAL_INDEX
+    header_found = False
+    ambiguous = []
+    pending_code = None
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped in NAV_WORDS:
+            continue
+
+        if "\t" in line:
+            cells = split_cells(line)
+            lowered = [c.lower() for c in cells]
+            # Header row: find Ideal Usage relative to Description.
+            if "description" in lowered and any(c.startswith("ideal usage") or c == "ideal" for c in lowered):
+                d = lowered.index("description")
+                i = next(n for n, c in enumerate(lowered) if c.startswith("ideal usage") or c == "ideal")
+                if i > d:
+                    ideal_idx = i - d
+                    header_found = True
+                pending_code = None
+                continue
+
+        if "\t" not in stripped and len(stripped) <= 15 and re.match(r"^[A-Z0-9]+$", stripped):
+            pending_code = stripped
+            continue
+
+        if "\t" in line and pending_code:
+            cells = split_cells(line)
+            if cells and cells[0] in ("Description", "Inventory Code"):
+                pending_code = None
+                continue
+            if len(cells) > ideal_idx:
+                val = parse_num(cells[ideal_idx])
+                if not header_found:
+                    # Old behaviour dropped blank cells; if that would give a
+                    # different number, flag it instead of guessing.
+                    squeezed = [c for c in cells if c]
+                    alt = parse_num(squeezed[ideal_idx]) if len(squeezed) > ideal_idx else None
+                    if alt != val:
+                        ambiguous.append(pending_code)
+                if val is not None:
+                    items[pending_code] = val
+        pending_code = None
+
+    if meta is not None:
+        meta.update({"header_found": header_found, "ideal_index": ideal_idx, "ambiguous": sorted(set(ambiguous))})
+    if ambiguous:
+        notes.append(
+            "Ideal Usage column was ambiguous (blank cells in row) for: " + ", ".join(sorted(set(ambiguous)))
+            + ". Check those numbers against PWR."
+        )
+    return items, notes
+
+
+def round_up_half(val):
+    return None if val is None else math.ceil(val * 2) / 2
+
+
+def round_up_whole(val):
+    return None if val is None else math.ceil(val)
+
+
+def compute_build_to(ideal_usage, units_per_case, round_mode):
+    if ideal_usage is None:
+        return None
+    raw = ideal_usage / units_per_case
+    return round_up_whole(raw) if round_mode == "whole" else round_up_half(raw)
+
+
+def format_build_to(value, round_mode):
+    if value is None:
+        return ""
+    if round_mode == "whole" or value == int(value):
+        return str(int(value))
+    return f"{value:.1f}"
+
+
+# ---------------------------------------------------------------------------
+# PWR browser automation
+# ---------------------------------------------------------------------------
+class PwrLoginError(Exception):
+    pass
+
+
+def _body_text(page):
+    try:
+        return page.inner_text("body")
+    except Exception:
+        return ""
+
+
+def check_logged_in(page):
+    body = _body_text(page)[:2000].lower()
+    if "invalid username or password" in body:
+        raise PwrLoginError("PWR rejected the username or password.")
+    if "login.aspx" in page.url.lower():
+        if "invalid" in body:
+            raise PwrLoginError("PWR rejected the username or password.")
+        raise PwrLoginError("PWR session ended (sent back to the login page). Try again.")
+
+
+def wait_until_settled(page, before_text=None, change_timeout_ms=10000, max_ms=30000, quiet_ms=1200):
+    """Wait for the report to finish loading instead of sleeping a fixed time.
+
+    If `before_text` is given, first wait (briefly) for the page to change,
+    then wait until the text stops changing for `quiet_ms`."""
+    deadline = time.monotonic() + max_ms / 1000
+    if before_text is not None:
+        # Catch the start of the reload (text changes or "Loading..." shows).
+        change_deadline = time.monotonic() + change_timeout_ms / 1000
+        while time.monotonic() < change_deadline:
+            if _body_text(page) != before_text:
+                break
+            page.wait_for_timeout(150)
+    try:
+        page.wait_for_function("() => !document.body.innerText.includes('Loading...')", timeout=max_ms)
+    except Exception:
+        pass
+
+    last = _body_text(page)
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(400)
+        current = _body_text(page)
+        if "Loading..." in current or current != last:
+            last = current
+            stable_since = time.monotonic()
+            continue
+        if (time.monotonic() - stable_since) * 1000 >= quiet_ms:
+            break
+    return last
+
+
+def pwr_login(page, username, password):
+    page.goto(PWR_LOGIN_URL, timeout=30000)
+    page.wait_for_selector("#txtUsername", timeout=15000)
+    page.fill("#txtUsername", username)
+    page.fill("#txtPassword", password)
+    try:
+        page.locator("#btnLogin").click(timeout=5000)
+    except Exception:
+        page.evaluate("document.getElementById('btnLogin').click()")
+    try:
+        page.wait_for_load_state("networkidle", timeout=30000)
+    except Exception:
+        pass
+    check_logged_in(page)
+
+
+def _scope_text(page):
+    loc = page.locator("#scope-selection")
+    return loc.first.inner_text() if loc.count() > 0 else ""
+
+
+def switch_report(page, report_id, store_number, attempts=3):
+    """Switch report + store scope; returns error string or None."""
+    scope = ""
+    for _ in range(attempts):
+        before = _body_text(page)
+        page.evaluate(
+            f'PwrJSSpa.ChangeReportAndFilters({report_id}, "sr_{store_number}", "Store-{store_number}", "", "")'
+        )
+        wait_until_settled(page, before_text=before)
+        check_logged_in(page)
+        scope = _scope_text(page)
+        if store_number in scope:
+            return None
+    return f"Could not switch report {report_id} to Store-{store_number} (PWR showed: {scope or 'nothing'})"
+
+
+def set_custom_date_range(page, start_str, end_str):
+    """Set a custom date range on the current report. Returns True if applied."""
+    before = _body_text(page)
+    page.locator("#date-selection").first.click()
+    custom_item = page.locator('[role="menuitem"]:has-text("Custom")').first
+    try:
+        custom_item.wait_for(state="visible", timeout=5000)
+    except Exception:
+        return False
+    custom_item.click()
+
+    begin_input = page.locator("#custom_date_begin_selector input.dx-texteditor-input").first
+    end_input = page.locator("#custom_date_end_selector input.dx-texteditor-input").first
+    try:
+        begin_input.wait_for(state="visible", timeout=5000)
+    except Exception:
+        return False
+    begin_input.click()
+    begin_input.fill(start_str)
+    if end_input.count() > 0:
+        end_input.click()
+        end_input.fill(end_str)
+    page.keyboard.press("Enter")
+    wait_until_settled(page, before_text=before)
+    return True
+
+
+def select_all_food_items(page):
+    row_type = page.locator("#row_type_selection")
+    if row_type.count() == 0:
+        return "Could not find the row type dropdown on the inventory report"
+    before = _body_text(page)
+    row_type.first.click()
+    all_food = page.locator('[role="menuitem"]:has-text("All Food Items")').first
+    try:
+        all_food.wait_for(state="visible", timeout=5000)
+    except Exception:
+        return "Could not find 'All Food Items' on the inventory report"
+    all_food.click()
+    wait_until_settled(page, before_text=before)
+    return None
+
+
+def scrape_order_data(page, date_start, date_end, store_number):
+    """Pull sales (RPT=4) and Ideal Usage (RPT=102) for one store + date range.
+
+    If PWR can't be switched to this store or these dates, nothing is read
+    from that report: the sheet shows '--' rather than numbers that might
+    belong to another store or another week.
+    `inventory_ok` is False when the Ideal Usage numbers can't be trusted."""
+    result = {"items": {}, "sales": None, "errors": [], "notes": [], "inventory_ok": False}
+    start_str, end_str = fmt_mdy(date_start), fmt_mdy(date_end)
+    rng = f"{fmt_md(date_start)}-{fmt_md(date_end)}"
+
+    # --- Sales (RPT=4) first so the store scope is set before RPT=102 ---
+    try:
+        page.goto(PWR_REPORT_URL, timeout=30000)
+        wait_until_settled(page)
+        check_logged_in(page)
+
+        err = switch_report(page, 4, store_number)
+        if err:
+            result["errors"].append(err)
+        if not set_custom_date_range(page, start_str, end_str):
+            result["errors"].append(f"Could not set {rng} on the sales report; sales left blank")
+        else:
+            # The sales row is matched by store number, so a failed scope
+            # switch can't pick up another store's sales.
+            result["sales"] = find_store_sales(_body_text(page), store_number)
+            if result["sales"] is None:
+                result["errors"].append(f"Sales for {rng} not found")
+    except PwrLoginError:
+        raise
+    except Exception as e:
+        result["errors"].append(f"Sales report error ({rng}): {e}")
+
+    # --- Inventory variance (RPT=102) ---
+    try:
+        err = switch_report(page, 102, store_number)
+        if err:
+            result["errors"].append(err + "; Ideal Usage left blank")
+            return result
+        err = select_all_food_items(page)
+        if err:
+            result["errors"].append(err + "; Ideal Usage left blank")
+            return result
+        # Report switch can reset the date range, so set it again.
+        if not set_custom_date_range(page, start_str, end_str):
+            result["errors"].append(f"Could not set {rng} on the inventory report; Ideal Usage left blank")
+            return result
+
+        items, notes = parse_inventory(_body_text(page))
+        result["items"] = items
+        result["notes"].extend(notes)
+        if items:
+            result["inventory_ok"] = True
+        else:
+            result["errors"].append(f"No inventory rows found for {rng}")
+    except PwrLoginError:
+        raise
+    except Exception as e:
+        result["errors"].append(f"Inventory report error ({rng}): {e}")
+
+    return result
+
+
+def combine_segments(seg_results, item_codes):
+    """Add up the history ranges that make one order column.
+
+    If any range's Ideal Usage couldn't be trusted, the whole column is left
+    blank. An item missing from only some ranges is summed from the ones that
+    have it and noted, since the total may be low."""
+    combined = {"items": {}, "sales": None, "notes": []}
+    if not seg_results or not all(r["inventory_ok"] for _, r in seg_results):
+        combined["column_failed"] = True
+    else:
+        combined["column_failed"] = False
+        for code in item_codes:
+            found = [r["items"][code] for _, r in seg_results if code in r["items"]]
+            if found:
+                combined["items"][code] = sum(found)
+                if len(found) < len(seg_results):
+                    missing = [describe_segments([s]) for s, r in seg_results if code not in r["items"]]
+                    combined["notes"].append(f"{code} not in PWR for {', '.join(missing)}; total may be low")
+    sales = [r["sales"] for _, r in seg_results]
+    if sales and all(v is not None for v in sales):
+        combined["sales"] = sum(sales)
+    return combined
+
+
+# ---------------------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------------------
+def generate_pdf(store_number, target_sunday, plan, orders_data, items, mode,
+                 partial_keys, had_errors, output_path, tonight=None):
+    from reportlab.lib.colors import Color
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.lib.units import inch
+    from reportlab.pdfgen import canvas
+
+    width, height = landscape(letter)
+    c = canvas.Canvas(str(output_path), pagesize=landscape(letter))
+    c.setTitle(f"Store {store_number} Build Sheet - week of {fmt_mdy(target_sunday)}")
+
+    black = Color(0, 0, 0)
+    grey = Color(0.45, 0.45, 0.45)
+    red = Color(0.75, 0.1, 0.1)
+    line_grey = Color(0.6, 0.6, 0.6)
+    header_colors = [Color(1, 0.95, 0.7), Color(0.7, 0.85, 1), Color(0.7, 1, 0.75)]
+
+    margin = 0.3 * inch
+    section_width = (width - 2 * margin) / 3
+    top_y = height - margin
+
+    c.setFillColor(black)
+    c.setFont("Helvetica-Bold", 16)
+    c.drawCentredString(width / 2, top_y - 4, f"Store {store_number} - Build Sheet")
+    c.setFont("Helvetica", 9)
+    basis = "last week" if mode == "normal" else "boost week + last week"
+    sub = f"Week of {fmt_mdy(target_sunday)}  |  Based on {basis}"
+    if tonight:
+        sub += f"  |  Tonight: {WINDOW_LABELS[tonight]} ({DELIVERY_DAYS[tonight]} delivery)"
+    c.drawCentredString(width / 2, top_y - 18, sub)
+    top_y -= 32
+
+    show_partial = [k for k in partial_keys if tonight is None or k == tonight]
+    footer_lines = 2 + (1 if show_partial else 0) + (1 if had_errors else 0)
+    bottom_limit = margin + footer_lines * 10 + 6
+    fixed_rows = 6  # label, covers, based on, sales, column header, gap
+    row_height = min(16, (top_y - bottom_limit - 12) / (len(items) + fixed_rows))
+    font_size = 7 if row_height >= 12 else 6
+    section_height = (len(items) + fixed_rows) * row_height + 8
+
+    for idx, key in enumerate(WINDOW_KEYS):
+        x = margin + idx * section_width
+        data = orders_data.get(key, {})
+        items_data = data.get("items", {})
+        failed = data.get("column_failed", False)
+        sales = data.get("sales")
+        t_start, t_end = plan[key]["covers"]
+        partial = key in show_partial
+        is_tonight = key == tonight
+        dim = tonight is not None and not is_tonight
+
+        c.setFillColor(header_colors[idx])
+        c.rect(x + 2, top_y - section_height, section_width - 4, section_height, fill=1, stroke=0)
+        if is_tonight:
+            c.setStrokeColor(black)
+            c.setLineWidth(2.5)
+            c.rect(x + 2, top_y - section_height, section_width - 4, section_height, fill=0, stroke=1)
+
+        y = top_y - 13
+        c.setFillColor(black)
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(x + 8, y, WINDOW_LABELS[key])
+        if is_tonight:
+            c.setFillColor(red)
+            c.drawRightString(x + section_width - 10, y, "<< TONIGHT")
+            c.setFillColor(black)
+
+        y -= row_height
+        c.setFont("Helvetica", 7)
+        c.drawString(x + 8, y, f"Covers {fmt_md(t_start)} - {fmt_md(t_end)}")
+        y -= row_height * 0.8
+        c.setFillColor(red if partial else grey)
+        c.drawString(x + 8, y, f"Based on {describe_segments(plan[key]['segments'])}"
+                     + ("  (PARTIAL DATA)" if partial else ""))
+        c.setFillColor(black)
+
+        y -= row_height
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(x + 8, y, "Last week sales:" if mode == "normal" else "History sales:")
+        c.drawString(x + 92, y, f"${sales:,.2f}" if sales is not None else "n/a")
+
+        y -= row_height + 2
+        c.setFont("Helvetica-Bold", 7)
+        c.drawString(x + 8, y, "Item")
+        c.drawString(x + 85, y, "Build To")
+        c.drawString(x + 130, y, "On Hand")
+        c.drawString(x + 180, y, "Order")
+
+        c.setFont("Helvetica", font_size)
+        c.setStrokeColor(line_grey)
+        c.setLineWidth(0.4)
+        for item_name, pwr_code, units, round_mode in items:
+            y -= row_height
+            c.setFillColor(grey if dim else black)
+            c.drawString(x + 8, y, item_name)
+            ideal = None if failed else items_data.get(pwr_code)
+            if ideal is None:
+                c.setFillColor(grey)
+                c.drawString(x + 85, y, "--")
+            else:
+                c.drawString(x + 85, y, format_build_to(compute_build_to(ideal, units, round_mode), round_mode))
+            c.setFillColor(black)
+            # write-in lines for On Hand / Order
+            c.line(x + 128, y - 2, x + 168, y - 2)
+            c.line(x + 178, y - 2, x + section_width - 10, y - 2)
+
+    # Footer
+    c.setFont("Helvetica", 7)
+    fy = margin
+    c.setFillColor(grey)
+    c.drawString(margin, fy, f"Generated {datetime.now().strftime('%m/%d/%Y %I:%M %p')}  |  Build Sheet Generator v{APP_VERSION}")
+    fy += 10
+    c.drawString(margin, fy, "'--' = no trustworthy PWR number for that item/order. Build To = Ideal Usage / units per case, rounded up.")
+    if had_errors:
+        fy += 10
+        c.setFillColor(red)
+        c.drawString(margin, fy, "Some PWR data could not be pulled for this store. Those spots show '--'. See the app for details.")
+    if show_partial:
+        fy += 10
+        c.setFillColor(red)
+        c.drawString(margin, fy, "PARTIAL DATA: the history for the marked order wasn't finished when this sheet was made.")
+
+    c.showPage()
+    c.save()
+    return str(output_path)
+
+
+# ---------------------------------------------------------------------------
+# Job runner
+# ---------------------------------------------------------------------------
+state_lock = threading.Lock()
+job_state = {
+    "status": "idle",  # idle | running | done | error
+    "progress": "",
+    "current_store": "",
+    "stores_total": 0,
+    "stores_done": 0,
+    "results": [],
+    "warnings": [],
+    "error": None,
+}
+
+
+def update_state(**kwargs):
+    with state_lock:
+        job_state.update(kwargs)
+
+
+def run_job(username, password, store_numbers, target_sunday, mode, past_boost_monday, new_boost_monday,
+            tonight, settings):
+    from playwright.sync_api import sync_playwright
+
+    items = settings["items"]
+    item_codes = [code for _, code, _, _ in items]
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost_monday, new_boost_monday)
+        today = date.today()
+        partial_keys = partial_columns(plan, today)
+        update_state(warnings=plan_warnings(plan, today, tonight, mode, new_boost_monday))
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_context(viewport={"width": 1920, "height": 1080}).new_page()
+
+                update_state(progress="Logging into PWR...")
+                pwr_login(page, username, password)
+
+                for i, store_num in enumerate(store_numbers):
+                    update_state(current_store=store_num)
+                    orders_data, store_errors, store_notes = {}, [], []
+                    for key in WINDOW_KEYS:
+                        seg_results = []
+                        for seg in plan[key]["segments"]:
+                            update_state(progress=(
+                                f"Store {store_num} ({i + 1}/{len(store_numbers)}): "
+                                f"{WINDOW_LABELS[key]}, {describe_segments([seg])}..."
+                            ))
+                            data = scrape_order_data(page, seg["start"], seg["end"], store_num)
+                            seg_results.append((seg, data))
+                            store_errors.extend(f"{WINDOW_LABELS[key]}: {e}" for e in data["errors"])
+                            store_notes.extend(f"{WINDOW_LABELS[key]}: {n}" for n in data["notes"])
+                        combined = combine_segments(seg_results, item_codes)
+                        orders_data[key] = combined
+                        store_notes.extend(f"{WINDOW_LABELS[key]}: {n}" for n in combined["notes"])
+                        if combined["column_failed"]:
+                            store_errors.append(f"{WINDOW_LABELS[key]}: left blank ('--') because PWR data couldn't be trusted")
+
+                    suffix = f"_{WINDOW_SHORT[tonight]}" if tonight else ""
+                    filename = f"{store_num}_{target_sunday:%Y%m%d}{suffix}.pdf"
+                    output_path = OUTPUT_DIR / filename
+                    result = {
+                        "store": store_num,
+                        "filename": filename,
+                        "missing_items": [
+                            name for name, code, _, _ in items
+                            if not any(code in orders_data[k]["items"] for k in WINDOW_KEYS)
+                            and not all(orders_data[k]["column_failed"] for k in WINDOW_KEYS)
+                        ],
+                        "errors": store_errors,
+                        "notes": store_notes,
+                    }
+                    try:
+                        generate_pdf(store_num, target_sunday, plan, orders_data, items, mode,
+                                     partial_keys, bool(store_errors), output_path, tonight)
+                    except PermissionError:
+                        # Don't stop the other stores over one open file.
+                        result["filename"] = None
+                        result["errors"] = [f"{filename} is open in another program (probably a PDF viewer). "
+                                            f"Close it and run this store again."] + store_errors
+                    with state_lock:
+                        job_state["results"].append(result)
+                        job_state["stores_done"] = i + 1
+            finally:
+                browser.close()
+
+        update_state(status="done", progress="Done. PDFs saved to Documents\\BuildSheets.")
+    except PwrLoginError as e:
+        update_state(status="error", error=str(e), progress=str(e))
+    except Exception as e:
+        update_state(status="error", error=f"Something went wrong: {e}", progress=f"Error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Web routes
+# ---------------------------------------------------------------------------
+@app.after_request
+def add_no_cache_headers(response):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@app.route("/")
+def index():
+    return render_template("index.html", version=APP_VERSION)
+
+
+@app.route("/api/health")
+def health():
+    return jsonify({"app": APP_NAME, "version": APP_VERSION})
+
+
+def order_day(now=None):
+    """Today's date for ordering purposes (just after midnight still counts as the night before)."""
+    now = now or datetime.now()
+    return (now - timedelta(hours=LATE_NIGHT_CUTOFF_HOURS)).date()
+
+
+def auto_detect_target_sunday(now=None):
+    """Return (target_sunday, tonight_key) from the day of the week.
+
+    On order nights we always use LAST WEEK's Sunday so the comparison week
+    (the week before that) is fully complete in PWR. Using today's Sunday
+    would try to pull future/incomplete data.
+
+      Sunday order   -> target Sunday = last Sunday (7 days ago)
+      Tuesday order  -> target Sunday = last Sunday
+      Thursday order -> target Sunday = last Sunday
+    On non-order days, defaults to last Sunday with no order night label.
+    Before 3 AM counts as the previous day."""
+    today = order_day(now)
+    # Always go back to last Sunday (never today's Sunday — that week isn't done)
+    days_since_sun = (today.weekday() + 1) % 7  # Sun=0, Mon=1, ..., Sat=6
+    if days_since_sun == 0:
+        # Today IS Sunday — go back 7 days to last Sunday
+        target = today - timedelta(days=7)
+    else:
+        target = today - timedelta(days=days_since_sun)
+    tonight = {6: "sunday", 1: "tuesday", 3: "thursday"}.get(today.weekday())
+    return target, tonight
+
+
+@app.route("/api/config")
+def get_config():
+    settings, problems = load_settings()
+    target_sunday, tonight = auto_detect_target_sunday()
+    return jsonify({
+        "order_windows": settings["order_windows"],
+        "settings_problems": problems,
+        "output_dir": str(OUTPUT_DIR),
+        "auto_sunday": target_sunday.isoformat(),
+        "auto_order_night": tonight.capitalize() if tonight else None,
+        "auto_delivery_day": DELIVERY_DAYS[tonight] if tonight else None,
+    })
+
+
+def _parse_iso_date(value, label):
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} is not a valid date")
+
+
+def parse_plan_inputs(data):
+    """(target_sunday, mode, past_boost_monday, new_boost_monday, tonight). Raises ValueError."""
+    mode = str(data.get("mode") or "normal").strip()
+    if mode not in ("normal", "boost"):
+        raise ValueError("Unknown mode.")
+
+    auto_sunday, auto_tonight = auto_detect_target_sunday()
+    sunday_raw = str(data.get("sunday_date") or "").strip()
+    target_sunday = _parse_iso_date(sunday_raw, "Sunday date") if sunday_raw else auto_sunday
+    if target_sunday.weekday() != 6:
+        raise ValueError(f"{fmt_mdy(target_sunday)} is not a Sunday.")
+    # Tonight's order is only known when she's on the auto-picked week.
+    tonight = auto_tonight if target_sunday == auto_sunday else None
+
+    past_boost = new_boost = None
+    if mode == "boost":
+        past_boost = _parse_iso_date(data.get("boost_monday"), "Last boost's Monday")
+        new_boost = _parse_iso_date(data.get("new_boost_monday"), "New boost's Monday")
+        for d, what in ((past_boost, "last boost"), (new_boost, "new boost")):
+            if d.weekday() != 0:
+                raise ValueError(f"{fmt_mdy(d)} is not a Monday. Pick the Monday the {what} started.")
+        if past_boost >= new_boost:
+            raise ValueError("The last boost has to start before the new boost.")
+    return target_sunday, mode, past_boost, new_boost, tonight
+
+
+@app.route("/api/preview", methods=["POST"])
+def preview():
+    data = request.get_json(silent=True) or {}
+    try:
+        target_sunday, mode, past_boost, new_boost, tonight = parse_plan_inputs(data)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    settings, _ = load_settings()
+    plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost, new_boost)
+    today = date.today()
+    partial = partial_columns(plan, today)
+    columns = []
+    for key in WINDOW_KEYS:
+        start, end = plan[key]["covers"]
+        columns.append({
+            "key": key,
+            "label": WINDOW_LABELS[key],
+            "covers": f"{fmt_md(start)}-{fmt_md(end)}",
+            "based_on": describe_segments(plan[key]["segments"]),
+            "partial": key in partial and (tonight is None or key == tonight),
+            "tonight": key == tonight,
+        })
+    return jsonify({"columns": columns, "warnings": plan_warnings(plan, today, tonight, mode, new_boost)})
+
+
+@app.route("/api/start", methods=["POST"])
+def start_job():
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")  # never strip passwords
+    stores_raw = str(data.get("stores") or "").strip()
+
+    if not username or not password:
+        return jsonify({"error": "Username and password are required."}), 400
+
+    store_numbers = list(dict.fromkeys(s for s in re.split(r"[,\s]+", stores_raw) if s))
+    if not store_numbers:
+        return jsonify({"error": "Enter at least one store number."}), 400
+    bad = [s for s in store_numbers if not STORE_RE.match(s)]
+    if bad:
+        return jsonify({"error": f"Store numbers should be digits only: {', '.join(bad)}"}), 400
+
+    try:
+        target_sunday, mode, past_boost, new_boost, tonight = parse_plan_inputs(data)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    settings, _ = load_settings()
+
+    with state_lock:
+        if job_state["status"] == "running":
+            return jsonify({"error": "A job is already running."}), 409
+        job_state.update({
+            "status": "running",
+            "progress": "Starting...",
+            "current_store": "",
+            "stores_total": len(store_numbers),
+            "stores_done": 0,
+            "results": [],
+            "warnings": [],
+            "error": None,
+        })
+
+    threading.Thread(
+        target=run_job,
+        args=(username, password, store_numbers, target_sunday, mode, past_boost, new_boost, tonight, settings),
+        daemon=True,
+    ).start()
+    return jsonify({"status": "started", "stores": store_numbers})
+
+
+@app.route("/api/status")
+def get_status():
+    with state_lock:
+        return jsonify(copy.deepcopy(job_state))
+
+
+@app.route("/api/download/<filename>")
+def download_pdf(filename):
+    if not FILENAME_RE.match(filename):
+        return jsonify({"error": "Invalid file name"}), 400
+    if not (OUTPUT_DIR / filename).is_file():
+        return jsonify({"error": "File not found"}), 404
+    return send_from_directory(OUTPUT_DIR, filename, as_attachment=False, mimetype="application/pdf")
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+STARTUP_LOG = OUTPUT_DIR / "startup.log"
+
+
+def log_startup(message):
+    """Print and also append to Documents\\BuildSheets\\startup.log for troubleshooting."""
+    print(message)
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STARTUP_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {message.strip()}\n")
+    except OSError:
+        pass
+
+
+def safe_pause(prompt="Press Enter to exit..."):
+    """Wait for Enter only when a person is at an interactive console."""
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input(prompt)
+        else:
+            time.sleep(5)
+    except (EOFError, OSError, RuntimeError, KeyboardInterrupt):
+        pass
+
+
+def chromium_ready():
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            p.chromium.launch(headless=True).close()
+        return True
+    except Exception as e:
+        first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+        log_startup(f"  Browser check failed: {first_line}")
+        return False
+
+
+def install_chromium():
+    """Install Playwright's Chromium using Playwright's own bundled driver.
+
+    (sys.executable is this exe when frozen, so 'python -m playwright' can't be used.)"""
+    from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+    driver = compute_driver_executable()
+    cmd = list(driver) if isinstance(driver, (tuple, list)) else [str(driver)]
+    env = get_driver_env()
+    log_startup(f"  Installing to: {env.get('PLAYWRIGHT_BROWSERS_PATH', '(default)')}")
+    try:
+        result = subprocess.run(cmd + ["install", "chromium"], env=env, timeout=600,
+                                stdin=subprocess.DEVNULL)
+        if result.returncode != 0:
+            log_startup(f"  Install exited with code {result.returncode}")
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_startup(f"  Install failed: {e}")
+        return False
+
+
+def ensure_playwright_browsers():
+    log_startup(f"  Browser folder: {os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '(Playwright default)')}")
+    if chromium_ready():
+        return True
+    log_startup("  First-time setup: downloading the browser component (about 150 MB). This only happens once.")
+    if install_chromium() and chromium_ready():
+        log_startup("  Browser component installed.")
+        return True
+    log_startup("  Could not set up the browser component. Check the internet connection and run the app again.")
+    log_startup(f"  Details are in {STARTUP_LOG}")
+    return False
+
+
+def existing_instance(port):
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{port}/api/health", timeout=1.5) as r:
+            return json.loads(r.read().decode()).get("app") == APP_NAME
+    except Exception:
+        return False
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((HOST, port))
+            return True
+        except OSError:
+            return False
+
+
+def main():
+    port = int(os.environ.get("PORT", DEFAULT_PORT))
+    print("=" * 50)
+    print(f"  Build Sheet Generator v{APP_VERSION}")
+    print("=" * 50)
+
+    if existing_instance(port):
+        print("  Already running. Opening it in your browser.")
+        webbrowser.open(f"http://{HOST}:{port}")
+        time.sleep(2)
+        return
+    while not port_free(port) and port < DEFAULT_PORT + 20:
+        port += 1
+
+    if not ensure_playwright_browsers():
+        safe_pause()
+        sys.exit(1)
+
+    _, problems = load_settings()
+    for p in problems:
+        print(f"  Settings warning: {p}")
+
+    url = f"http://{HOST}:{port}"
+    print(f"  Opening in your browser. If it doesn't open, go to: {url}")
+    print(f"  PDFs are saved to: {OUTPUT_DIR}")
+    print("  Close this window to stop the app.")
+    print("=" * 50)
+    threading.Timer(1.5, webbrowser.open, args=[url]).start()
+    app.run(host=HOST, port=port, debug=False)
+
+
+if __name__ == "__main__":
+    main()
