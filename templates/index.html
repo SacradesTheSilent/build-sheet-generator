@@ -108,17 +108,16 @@
     <div class="field-error" id="sundayError"></div>
 
     <div id="boostDates" style="display:none">
-      <div class="row">
-        <div>
-          <label for="boost_monday">Last boost started (Mon)</label>
-          <input type="date" id="boost_monday">
-        </div>
-        <div>
-          <label for="new_boost_monday">New boost starts (Mon)</label>
-          <input type="date" id="new_boost_monday">
-        </div>
+      <label for="boost_monday">What Monday did the last boost start?</label>
+      <input type="date" id="boost_monday">
+      <label style="margin-top:0.25rem">The new boost week is</label>
+      <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem">
+        <label class="check"><input type="radio" name="boostWhen" value="next"> Starting next Monday <span class="whenDate" data-when="next"></span></label>
+        <label class="check"><input type="radio" name="boostWhen" value="this"> This week (started this past Monday) <span class="whenDate" data-when="this"></span></label>
+        <label class="check"><input type="radio" name="boostWhen" value="last"> Just ended (it was last week) <span class="whenDate" data-when="last"></span></label>
       </div>
-      <p class="hint">Days inside the new boost use the matching day of the last boost. Other days use last week. Both dates are remembered.</p>
+      <input type="hidden" id="new_boost_monday">
+      <p class="hint">Boost days use the matching day of the last boost. Other days use last week, skipping boost weeks. Remembered until the week after the boost.</p>
       <div class="field-error" id="boostError"></div>
     </div>
 
@@ -149,6 +148,23 @@ let autoSundayISO = null;
 function parseISO(s) { if (!s) return null; const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
 function toISO(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 function md(d) { return `${d.getMonth() + 1}/${d.getDate()}`; }
+// Order nights can run past midnight; before 3 AM still counts as the night before.
+function orderToday() { const n = new Date(Date.now() - 3 * 3600000); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); }
+function weekMonday(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7)); }
+function boostMondayFor(when) {
+  const m = weekMonday(orderToday());
+  const shift = { next: 7, this: 0, last: -7 }[when];
+  return new Date(m.getFullYear(), m.getMonth(), m.getDate() + shift);
+}
+function syncBoostWhen() {
+  const picked = document.querySelector('input[name="boostWhen"]:checked');
+  $('new_boost_monday').value = picked ? toISO(boostMondayFor(picked.value)) : '';
+}
+function restoreBoostWhen() {
+  const saved = $('new_boost_monday').value;
+  for (const r of document.querySelectorAll('input[name="boostWhen"]')) r.checked = saved === toISO(boostMondayFor(r.value));
+  for (const s of document.querySelectorAll('.whenDate')) s.textContent = `(${md(boostMondayFor(s.dataset.when))})`;
+}
 function thisSunday() { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate() - t.getDay()); }
 
 function showFieldError(id, msg) { const el = $(id); el.textContent = msg || ''; el.style.display = msg ? 'block' : 'none'; }
@@ -163,7 +179,8 @@ function validateDates() {
   if ($('boostToggle').checked) {
     const last = parseISO($('boost_monday').value), next = parseISO($('new_boost_monday').value);
     let msg = '';
-    if (!last || !next) msg = 'Pick the Monday the last boost started and the Monday the new boost starts.';
+    if (!last) msg = 'Pick the Monday the last boost started.';
+    else if (!next) msg = 'Pick whether the new boost starts next Monday, is this week, or just ended.';
     else if (last.getDay() !== 1) msg = `${md(last)} is not a Monday.`;
     else if (next.getDay() !== 1) msg = `${md(next)} is not a Monday.`;
     else if (last >= next) msg = 'The last boost has to start before the new boost.';
@@ -247,6 +264,8 @@ function restore() {
     $('stores').value = localStorage.getItem('bsg_stores') || '';
     $('boost_monday').value = localStorage.getItem('bsg_boost_last') || '';
     $('new_boost_monday').value = localStorage.getItem('bsg_boost_new') || '';
+    restoreBoostWhen();
+    if (!document.querySelector('input[name="boostWhen"]:checked')) $('new_boost_monday').value = '';
     // Keep Boost ticked through the week after the boost, so "last week" skips the boost days.
     const next = parseISO($('new_boost_monday').value);
     const stillBoost = next && (new Date() - next) / 86400000 < 14;
@@ -367,6 +386,7 @@ function showError(msg) {
 // ---------- init ----------
 async function init() {
   restore();
+  restoreBoostWhen();
   let cfg = {};
   try {
     cfg = await (await fetch('/api/config')).json();
@@ -388,8 +408,9 @@ async function init() {
     setAutoLabel(isAuto, cfg.auto_order_night, cfg.auto_delivery_day);
     renderPreview();
   });
-  for (const id of ['boost_monday', 'new_boost_monday']) {
-    $(id).addEventListener('change', () => { remember(); renderPreview(); });
+  $('boost_monday').addEventListener('change', () => { remember(); renderPreview(); });
+  for (const r of document.querySelectorAll('input[name="boostWhen"]')) {
+    r.addEventListener('change', () => { syncBoostWhen(); remember(); renderPreview(); });
   }
   $('generateBtn').addEventListener('click', startJob);
   $('password').addEventListener('keydown', (e) => { if (e.key === 'Enter') startJob(); });

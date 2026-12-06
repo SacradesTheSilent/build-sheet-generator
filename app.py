@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.2.0"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -147,12 +147,12 @@ app = Flask(
 # ---------------------------------------------------------------------------
 # Settings (editable by the user in Documents\BuildSheets\settings.json)
 # ---------------------------------------------------------------------------
-# Order windows are day offsets from the week's Sunday, both ends inclusive.
-# Rule: each order covers from its truck day through the day the truck
-# AFTER the next one arrives.
-#   Sunday order   -> Sun (0) .. Thu (4)
-#   Tuesday order  -> Tue (2) .. Sun (7)
-#   Thursday order -> Thu (4) .. Tue (9)
+# Order windows are day offsets from the order week's Sunday, both ends inclusive.
+# Trucks arrive two days after the order. Rule: each order covers from its
+# truck day through two days past the NEXT truck.
+#   Sunday order   -> truck Tue, next truck Thu -> Tue (2) .. Sat (6)
+#   Tuesday order  -> truck Thu, next truck Sun -> Thu (4) .. Tue (9)
+#   Thursday order -> truck Sun, next truck Tue -> Sun (7) .. Thu (11)
 DEFAULT_SETTINGS = {
     "_help": (
         "order_windows: [first_day, last_day] counted from Sunday = 0 "
@@ -161,9 +161,9 @@ DEFAULT_SETTINGS = {
         "Delete this file to restore defaults."
     ),
     "order_windows": {
-        "sunday": [1, 4],
-        "tuesday": [3, 7],
-        "thursday": [5, 9],
+        "sunday": [2, 6],
+        "tuesday": [4, 9],
+        "thursday": [7, 11],
     },
     "items": [
         ["LG", "14SCRDO", 8, "whole"],
@@ -195,7 +195,10 @@ DEFAULT_SETTINGS = {
 WINDOW_KEYS = ["sunday", "tuesday", "thursday"]
 WINDOW_LABELS = {"sunday": "Sunday Order", "tuesday": "Tuesday Order", "thursday": "Thursday Order"}
 WINDOW_SHORT = {"sunday": "sun", "tuesday": "tue", "thursday": "thu"}
-DELIVERY_DAYS = {"sunday": "Tuesday", "tuesday": "Thursday", "thursday": "Saturday"}
+DELIVERY_DAYS = {"sunday": "Tuesday", "tuesday": "Thursday", "thursday": "Sunday"}
+# Windows shipped before 2.2.0 (assumed next-day trucks). Saved settings with
+# exactly these are replaced with the new defaults.
+OLD_DEFAULT_WINDOWS = {"sunday": [1, 4], "tuesday": [3, 7], "thursday": [5, 9]}
 # Order nights can run a little past midnight; until this hour the app still
 # treats it as the previous day.
 LATE_NIGHT_CUTOFF_HOURS = 3
@@ -207,6 +210,9 @@ def _validate_settings(raw):
     settings = copy.deepcopy(DEFAULT_SETTINGS)
 
     windows = raw.get("order_windows")
+    if windows == OLD_DEFAULT_WINDOWS:
+        windows = None
+        problems.append("Order windows updated to the 2-day truck schedule (Tue-Sat, Thu-Tue, Sun-Thu)")
     if windows is not None:
         try:
             parsed = {}
@@ -250,7 +256,14 @@ def load_settings():
         raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
     except Exception as e:
         return copy.deepcopy(DEFAULT_SETTINGS), [f"settings.json could not be read ({e}); using defaults"]
-    return _validate_settings(raw)
+    settings, problems = _validate_settings(raw)
+    if raw.get("order_windows") == OLD_DEFAULT_WINDOWS:
+        try:
+            raw["order_windows"] = DEFAULT_SETTINGS["order_windows"]
+            SETTINGS_PATH.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+    return settings, problems
 
 
 # ---------------------------------------------------------------------------
@@ -268,31 +281,32 @@ def _in_week(d, monday):
     return monday is not None and monday <= d <= monday + timedelta(days=6)
 
 
-def history_day(d, mode, past_boost_monday=None, new_boost_monday=None):
-    """Which past day supplies the numbers for day `d`, and whether it's a boost day.
+def history_day(d, mode, past_boost_monday=None, new_boost_monday=None, today=None):
+    """Which past day supplies the numbers for day `d`, and what kind of day it is.
 
-    Normal: the same weekday last week.
+    Normal: the same weekday last week. If that day isn't finished yet in PWR
+    (it's today or later), step back another week ("older").
     Boost: days inside the new boost week use the matching day of the past
     boost week (boost Monday from boost Monday, ...). Days outside it use the
     same weekday last week, stepping back further if that would land inside
-    either boost week."""
+    either boost week (so the week after a boost isn't built from boost days)."""
     if mode == "boost" and _in_week(d, new_boost_monday):
         return past_boost_monday + (d - new_boost_monday), "boost"
     src = d - timedelta(days=7)
-    if mode == "boost":
-        while _in_week(src, new_boost_monday) or _in_week(src, past_boost_monday):
-            src -= timedelta(days=7)
-    return src, "normal"
+    while ((today is not None and src >= today)
+           or (mode == "boost" and (_in_week(src, new_boost_monday) or _in_week(src, past_boost_monday)))):
+        src -= timedelta(days=7)
+    return src, ("normal" if src == d - timedelta(days=7) else "older")
 
 
-def history_segments(window_start, window_end, mode, past_boost_monday=None, new_boost_monday=None):
+def history_segments(window_start, window_end, mode, past_boost_monday=None, new_boost_monday=None, today=None):
     """Group the window's days into contiguous history ranges.
 
     Returns [{"start", "end", "kind", "covers_start", "covers_end"}, ...]."""
     segments = []
     d = window_start
     while d <= window_end:
-        src, kind = history_day(d, mode, past_boost_monday, new_boost_monday)
+        src, kind = history_day(d, mode, past_boost_monday, new_boost_monday, today)
         last = segments[-1] if segments else None
         if last and last["kind"] == kind and last["end"] + timedelta(days=1) == src:
             last["end"] = src
@@ -303,15 +317,18 @@ def history_segments(window_start, window_end, mode, past_boost_monday=None, new
     return segments
 
 
-def build_plan(target_sunday, windows_cfg, mode, past_boost_monday=None, new_boost_monday=None):
-    """{key: {"covers": (start, end), "segments": [...]}} for each order column."""
+def build_plan(target_sunday, windows_cfg, mode, past_boost_monday=None, new_boost_monday=None, today=None):
+    """{key: {"covers": (start, end), "segments": [...]}} for each order column.
+
+    `today` is the order day; history days that aren't finished by then come
+    from one week further back."""
     if mode == "boost" and (past_boost_monday is None or new_boost_monday is None):
         raise ValueError("Boost mode needs both boost Mondays")
     plan = {}
     for key, (start, end) in get_order_windows(target_sunday, windows_cfg).items():
         plan[key] = {
             "covers": (start, end),
-            "segments": history_segments(start, end, mode, past_boost_monday, new_boost_monday),
+            "segments": history_segments(start, end, mode, past_boost_monday, new_boost_monday, today),
         }
     return plan
 
@@ -320,7 +337,11 @@ def describe_segments(segments):
     parts = []
     for s in segments:
         rng = fmt_md(s["start"]) if s["start"] == s["end"] else f"{fmt_md(s['start'])}-{fmt_md(s['end'])}"
-        parts.append(f"boost {rng}" if s["kind"] == "boost" else rng)
+        if s["kind"] == "boost":
+            rng = f"boost {rng}"
+        elif s["kind"] == "older":
+            rng = f"{rng} (2 wks back)"
+        parts.append(rng)
     return " + ".join(parts)
 
 
@@ -883,8 +904,8 @@ def run_job(username, password, store_numbers, target_sunday, mode, past_boost_m
     item_codes = [code for _, code, _, _ in items]
     try:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost_monday, new_boost_monday)
-        today = date.today()
+        today = order_day()
+        plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost_monday, new_boost_monday, today)
         partial_keys = partial_columns(plan, today)
         update_state(warnings=plan_warnings(plan, today, tonight, mode, new_boost_monday))
 
@@ -980,23 +1001,16 @@ def order_day(now=None):
 def auto_detect_target_sunday(now=None):
     """Return (target_sunday, tonight_key) from the day of the week.
 
-    On order nights we always use LAST WEEK's Sunday so the comparison week
-    (the week before that) is fully complete in PWR. Using today's Sunday
-    would try to pull future/incomplete data.
-
-      Sunday order   -> target Sunday = last Sunday (7 days ago)
-      Tuesday order  -> target Sunday = last Sunday
-      Thursday order -> target Sunday = last Sunday
-    On non-order days, defaults to last Sunday with no order night label.
+    The order week starts on the most recent Sunday (today on a Sunday night).
+    Each column's history is the same days one week earlier; any day that
+    isn't finished in PWR yet comes from two weeks back instead.
+    On non-order days, defaults to this week with no order night label.
     Before 3 AM counts as the previous day."""
     today = order_day(now)
-    # Always go back to last Sunday (never today's Sunday — that week isn't done)
+    # The order week starts on the most recent Sunday (today, on a Sunday).
+    # History comes from the week(s) before, so nothing future is pulled.
     days_since_sun = (today.weekday() + 1) % 7  # Sun=0, Mon=1, ..., Sat=6
-    if days_since_sun == 0:
-        # Today IS Sunday — go back 7 days to last Sunday
-        target = today - timedelta(days=7)
-    else:
-        target = today - timedelta(days=days_since_sun)
+    target = today - timedelta(days=days_since_sun)
     tonight = {6: "sunday", 1: "tuesday", 3: "thursday"}.get(today.weekday())
     return target, tonight
 
@@ -1056,8 +1070,8 @@ def preview():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     settings, _ = load_settings()
-    plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost, new_boost)
-    today = date.today()
+    today = order_day()
+    plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost, new_boost, today)
     partial = partial_columns(plan, today)
     columns = []
     for key in WINDOW_KEYS:
