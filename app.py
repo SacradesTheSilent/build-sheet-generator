@@ -293,8 +293,11 @@ def history_day(d, mode, past_boost_monday=None, new_boost_monday=None, today=No
     if mode == "boost" and _in_week(d, new_boost_monday):
         return past_boost_monday + (d - new_boost_monday), "boost"
     src = d - timedelta(days=7)
+    # The last boost week is always skipped, boost box ticked or not, so a week
+    # right after a boost is never built from boost numbers.
     while ((today is not None and src >= today)
-           or (mode == "boost" and (_in_week(src, new_boost_monday) or _in_week(src, past_boost_monday)))):
+           or _in_week(src, past_boost_monday)
+           or (mode == "boost" and _in_week(src, new_boost_monday))):
         src -= timedelta(days=7)
     return src, ("normal" if src == d - timedelta(days=7) else "older")
 
@@ -721,6 +724,63 @@ def scrape_order_data(page, date_start, date_end, store_number):
     return result
 
 
+def scrape_sales(page, date_start, date_end, store_number):
+    """Net sales for one store + date range from the sales report, or None."""
+    try:
+        page.goto(PWR_REPORT_URL, timeout=30000)
+        wait_until_settled(page)
+        check_logged_in(page)
+        if switch_report(page, 4, store_number):
+            return None
+        if not set_custom_date_range(page, fmt_mdy(date_start), fmt_mdy(date_end)):
+            return None
+        return find_store_sales(_body_text(page), store_number)
+    except PwrLoginError:
+        raise
+    except Exception:
+        return None
+
+
+BOOST_SPIKE = 0.20   # last week this far above the weeks before looks like a boost
+
+
+def boost_spike_warning(page, store_number, today, past_boost_monday, new_boost_monday):
+    """Warn if the last 7 finished days' sales jumped like a boost nobody entered.
+
+    Compares the 7 days before tonight with the same 7 days 1-3 weeks earlier
+    (skipping any known boost week)."""
+    known = [m for m in (past_boost_monday, new_boost_monday) if m]
+
+    def touches_boost(start):
+        return any(_in_week(start + timedelta(days=i), m) for i in range(7) for m in known)
+
+    start = today - timedelta(days=7)
+    if touches_boost(start):
+        return None
+    last = scrape_sales(page, start, start + timedelta(days=6), store_number)
+    if not last:
+        return None
+    before = []
+    s = start
+    while len(before) < 3 and s > start - timedelta(days=7 * 8):
+        s -= timedelta(days=7)
+        if touches_boost(s):
+            continue
+        v = scrape_sales(page, s, s + timedelta(days=6), store_number)
+        if v:
+            before.append(v)
+    if not before:
+        return None
+    jump = last / (sum(before) / len(before)) - 1
+    if jump < BOOST_SPIKE:
+        return None
+    mid = today - timedelta(days=4)
+    likely_monday = mid - timedelta(days=mid.weekday())
+    return (f"Store {store_number}: sales for {fmt_md(start)}-{fmt_md(start + timedelta(days=6))} were "
+            f"{jump:.0%} above the weeks before. If that was a boost, enter {fmt_md(likely_monday)} as the "
+            f"last boost's Monday and run it again, or this order will come in heavy.")
+
+
 def combine_segments(seg_results, item_codes):
     """Add up the history ranges that make one order column.
 
@@ -920,6 +980,12 @@ def run_job(username, password, store_numbers, target_sunday, mode, past_boost_m
                 for i, store_num in enumerate(store_numbers):
                     update_state(current_store=store_num)
                     orders_data, store_errors, store_notes = {}, [], []
+                    update_state(progress=f"Store {store_num}: checking last week for an unmarked boost...")
+                    spike = boost_spike_warning(page, store_num, today, past_boost_monday, new_boost_monday)
+                    if spike:
+                        with state_lock:
+                            job_state["warnings"] = job_state.get("warnings", []) + [spike]
+                        store_errors.append(spike)
                     for key in WINDOW_KEYS:
                         seg_results = []
                         for seg in plan[key]["segments"]:
@@ -1051,12 +1117,17 @@ def parse_plan_inputs(data):
     tonight = auto_tonight if target_sunday == auto_sunday else None
 
     past_boost = new_boost = None
+    last_raw = str(data.get("boost_monday") or "").strip()
+    if last_raw:
+        past_boost = _parse_iso_date(last_raw, "Last boost's Monday")
+        if past_boost.weekday() != 0:
+            raise ValueError(f"{fmt_mdy(past_boost)} is not a Monday. Pick the Monday the last boost started.")
     if mode == "boost":
-        past_boost = _parse_iso_date(data.get("boost_monday"), "Last boost's Monday")
+        if past_boost is None:
+            raise ValueError("Enter the Monday the last boost started.")
         new_boost = _parse_iso_date(data.get("new_boost_monday"), "New boost's Monday")
-        for d, what in ((past_boost, "last boost"), (new_boost, "new boost")):
-            if d.weekday() != 0:
-                raise ValueError(f"{fmt_mdy(d)} is not a Monday. Pick the Monday the {what} started.")
+        if new_boost.weekday() != 0:
+            raise ValueError(f"{fmt_mdy(new_boost)} is not a Monday.")
         if past_boost >= new_boost:
             raise ValueError("The last boost has to start before the new boost.")
     return target_sunday, mode, past_boost, new_boost, tonight

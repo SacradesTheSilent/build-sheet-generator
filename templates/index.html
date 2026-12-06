@@ -107,20 +107,21 @@
     <p class="hint" id="truckHint" style="display:none;margin-top:-0.5rem"></p>
     <div class="field-error" id="sundayError"></div>
 
+    <label for="boost_monday">Last boost week started (Mon)</label>
+    <input type="date" id="boost_monday">
+    <p class="hint">Always skipped when pulling "last week", so orders after a boost don't come in heavy. Updates itself when a new boost ends.</p>
+
     <div id="boostDates" style="display:none">
-      <label for="boost_monday">What Monday did the last boost start?</label>
-      <input type="date" id="boost_monday">
       <label style="margin-top:0.25rem">The new boost week is</label>
       <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem">
         <label class="check"><input type="radio" name="boostWhen" value="next"> Starting next Monday <span class="whenDate" data-when="next"></span></label>
         <label class="check"><input type="radio" name="boostWhen" value="this"> This week (started this past Monday) <span class="whenDate" data-when="this"></span></label>
-        <label class="check"><input type="radio" name="boostWhen" value="last"> Just ended (it was last week) <span class="whenDate" data-when="last"></span></label>
       </div>
       <input type="hidden" id="new_boost_monday">
-      <p class="hint">Boost days use the matching day of the last boost. Other days use last week, skipping boost weeks. Remembered until the week after the boost.</p>
-      <div class="field-error" id="boostError"></div>
+      <p class="hint">Boost days use the matching day of the last boost week. Other days use last week.</p>
     </div>
 
+    <div class="field-error" id="boostError"></div>
     <div class="preview" id="preview"></div>
 
     <button id="generateBtn">Generate Build Sheets</button>
@@ -153,7 +154,7 @@ function orderToday() { const n = new Date(Date.now() - 3 * 3600000); return new
 function weekMonday(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7)); }
 function boostMondayFor(when) {
   const m = weekMonday(orderToday());
-  const shift = { next: 7, this: 0, last: -7 }[when];
+  const shift = { next: 7, this: 0 }[when];
   return new Date(m.getFullYear(), m.getMonth(), m.getDate() + shift);
 }
 function syncBoostWhen() {
@@ -180,13 +181,17 @@ function validateDates() {
     const last = parseISO($('boost_monday').value), next = parseISO($('new_boost_monday').value);
     let msg = '';
     if (!last) msg = 'Pick the Monday the last boost started.';
-    else if (!next) msg = 'Pick whether the new boost starts next Monday, is this week, or just ended.';
+    else if (!next) msg = 'Pick whether the new boost starts next Monday or is this week.';
     else if (last.getDay() !== 1) msg = `${md(last)} is not a Monday.`;
     else if (next.getDay() !== 1) msg = `${md(next)} is not a Monday.`;
     else if (last >= next) msg = 'The last boost has to start before the new boost.';
     showFieldError('boostError', msg);
     if (msg) ok = false;
-  } else showFieldError('boostError', '');
+  } else {
+    const last = parseISO($('boost_monday').value);
+    showFieldError('boostError', last && last.getDay() !== 1 ? `${md(last)} is not a Monday.` : '');
+    if (last && last.getDay() !== 1) ok = false;
+  }
   return ok;
 }
 
@@ -195,7 +200,7 @@ function planInputs() {
   return {
     sunday_date: $('sunday_date').value,
     mode: isBoost ? 'boost' : 'normal',
-    boost_monday: isBoost ? $('boost_monday').value : null,
+    boost_monday: $('boost_monday').value || null,
     new_boost_monday: isBoost ? $('new_boost_monday').value : null,
   };
 }
@@ -264,12 +269,18 @@ function restore() {
     $('stores').value = localStorage.getItem('bsg_stores') || '';
     $('boost_monday').value = localStorage.getItem('bsg_boost_last') || '';
     $('new_boost_monday').value = localStorage.getItem('bsg_boost_new') || '';
+    // Once the new boost week is over, it becomes the "last boost".
+    const nb = parseISO($('new_boost_monday').value);
+    if (nb && nb < weekMonday(orderToday())) {
+      $('boost_monday').value = toISO(nb);
+      $('new_boost_monday').value = '';
+      localStorage.setItem('bsg_boost', '');
+      localStorage.setItem('bsg_boost_last', $('boost_monday').value);
+      localStorage.setItem('bsg_boost_new', '');
+    }
     restoreBoostWhen();
     if (!document.querySelector('input[name="boostWhen"]:checked')) $('new_boost_monday').value = '';
-    // Keep Boost ticked through the week after the boost, so "last week" skips the boost days.
-    const next = parseISO($('new_boost_monday').value);
-    const stillBoost = next && (new Date() - next) / 86400000 < 14;
-    $('boostToggle').checked = !!(localStorage.getItem('bsg_boost') && stillBoost);
+    $('boostToggle').checked = !!(localStorage.getItem('bsg_boost') && $('new_boost_monday').value);
   } catch (e) { /* ignore */ }
   $('boostDates').style.display = $('boostToggle').checked ? 'block' : 'none';
 }
