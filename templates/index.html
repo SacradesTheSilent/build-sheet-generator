@@ -107,19 +107,25 @@
     <p class="hint" id="truckHint" style="display:none;margin-top:-0.5rem"></p>
     <div class="field-error" id="sundayError"></div>
 
-    <label for="boost_monday">Last boost week started (Mon)</label>
-    <input type="date" id="boost_monday">
-    <p class="hint">Always skipped when pulling "last week", so orders after a boost don't come in heavy. Updates itself when a new boost ends.</p>
+    <label>Last boost</label>
+    <div class="row">
+      <div><input type="date" id="last_boost_start" title="First day of the last boost"></div>
+      <div><input type="date" id="last_boost_end" title="Last day of the last boost"></div>
+    </div>
+    <p class="hint" style="margin-top:-0.5rem">First day and last day. Always skipped when pulling "last week". Updates itself when the current boost ends.</p>
 
     <div id="boostDates" style="display:none">
-      <label style="margin-top:0.25rem">The new boost week is</label>
-      <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem">
-        <label class="check"><input type="radio" name="boostWhen" value="next"> Starting next Monday <span class="whenDate" data-when="next"></span></label>
-        <label class="check"><input type="radio" name="boostWhen" value="this"> This week (started this past Monday) <span class="whenDate" data-when="this"></span></label>
+      <label>Current / upcoming boost</label>
+      <div class="row">
+        <div><input type="date" id="new_boost_start" title="First day of this boost"></div>
+        <div><input type="date" id="new_boost_end" title="Last day of this boost"></div>
       </div>
-      <input type="hidden" id="new_boost_monday">
-      <p class="hint">Boost days use the matching day of the last boost week. Other days use last week.</p>
+      <p class="hint" style="margin-top:-0.5rem">Boosts can be any length (e.g. Mon through the next Wed). Boost days copy earlier days of this same boost when they're done, otherwise the matching day of the last boost.</p>
     </div>
+
+    <label for="closed_dates">Closed days to skip</label>
+    <input type="text" id="closed_dates" placeholder="e.g. 11/26/2026, 12/25/2026">
+    <p class="hint">Holidays the store was closed. Never used as history; the app steps back a week instead.</p>
 
     <div class="field-error" id="boostError"></div>
     <div class="preview" id="preview"></div>
@@ -152,19 +158,19 @@ function md(d) { return `${d.getMonth() + 1}/${d.getDate()}`; }
 // Order nights can run past midnight; before 3 AM still counts as the night before.
 function orderToday() { const n = new Date(Date.now() - 3 * 3600000); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); }
 function weekMonday(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7)); }
-function boostMondayFor(when) {
-  const m = weekMonday(orderToday());
-  const shift = { next: 7, this: 0 }[when];
-  return new Date(m.getFullYear(), m.getMonth(), m.getDate() + shift);
-}
-function syncBoostWhen() {
-  const picked = document.querySelector('input[name="boostWhen"]:checked');
-  $('new_boost_monday').value = picked ? toISO(boostMondayFor(picked.value)) : '';
-}
-function restoreBoostWhen() {
-  const saved = $('new_boost_monday').value;
-  for (const r of document.querySelectorAll('input[name="boostWhen"]')) r.checked = saved === toISO(boostMondayFor(r.value));
-  for (const s of document.querySelectorAll('.whenDate')) s.textContent = `(${md(boostMondayFor(s.dataset.when))})`;
+function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+// "11/26/2026, 12/25" -> ['2026-11-26', ...]; a missing year means this year.
+function parseClosed(text) {
+  const out = [], bad = [];
+  for (const raw of (text || '').split(/[,\s]+/).filter(Boolean)) {
+    const m = raw.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
+    if (!m) { bad.push(raw); continue; }
+    let y = m[3] ? +m[3] : new Date().getFullYear(); if (y < 100) y += 2000;
+    const d = new Date(y, +m[1] - 1, +m[2]);
+    if (d.getMonth() !== +m[1] - 1) { bad.push(raw); continue; }
+    out.push(toISO(d));
+  }
+  return { dates: out, bad };
 }
 function thisSunday() { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate() - t.getDay()); }
 
@@ -177,31 +183,32 @@ function validateDates() {
   else if (target.getDay() !== 0) { showFieldError('sundayError', `${md(target)} is not a Sunday.`); ok = false; }
   else showFieldError('sundayError', '');
 
-  if ($('boostToggle').checked) {
-    const last = parseISO($('boost_monday').value), next = parseISO($('new_boost_monday').value);
-    let msg = '';
-    if (!last) msg = 'Pick the Monday the last boost started.';
-    else if (!next) msg = 'Pick whether the new boost starts next Monday or is this week.';
-    else if (last.getDay() !== 1) msg = `${md(last)} is not a Monday.`;
-    else if (next.getDay() !== 1) msg = `${md(next)} is not a Monday.`;
-    else if (last >= next) msg = 'The last boost has to start before the new boost.';
-    showFieldError('boostError', msg);
-    if (msg) ok = false;
-  } else {
-    const last = parseISO($('boost_monday').value);
-    showFieldError('boostError', last && last.getDay() !== 1 ? `${md(last)} is not a Monday.` : '');
-    if (last && last.getDay() !== 1) ok = false;
+  let msg = '';
+  const ls = parseISO($('last_boost_start').value), le = parseISO($('last_boost_end').value);
+  if (le && !ls) msg = 'Add the first day of the last boost.';
+  else if (ls && le && le < ls) msg = 'The last boost ends before it starts.';
+  if (!msg && $('boostToggle').checked) {
+    const ns = parseISO($('new_boost_start').value), ne = parseISO($('new_boost_end').value);
+    if (!ns) msg = 'Pick the first day of the current boost.';
+    else if (ne && ne < ns) msg = 'The current boost ends before it starts.';
+    else if (ls && (le || addDays(ls, 6)) >= ns) msg = 'The last boost has to end before the current one starts.';
   }
+  const bad = parseClosed($('closed_dates').value).bad;
+  if (!msg && bad.length) msg = `Closed days: couldn't read ${bad.join(', ')}. Use M/D/YYYY.`;
+  showFieldError('boostError', msg);
+  if (msg) ok = false;
   return ok;
 }
-
 function planInputs() {
   const isBoost = $('boostToggle').checked;
   return {
     sunday_date: $('sunday_date').value,
     mode: isBoost ? 'boost' : 'normal',
-    boost_monday: $('boost_monday').value || null,
-    new_boost_monday: isBoost ? $('new_boost_monday').value : null,
+    last_boost_start: $('last_boost_start').value || null,
+    last_boost_end: $('last_boost_end').value || null,
+    new_boost_start: isBoost ? ($('new_boost_start').value || null) : null,
+    new_boost_end: isBoost ? ($('new_boost_end').value || null) : null,
+    closed_dates: parseClosed($('closed_dates').value).dates,
   };
 }
 
@@ -253,34 +260,41 @@ function togglePw() {
   $('pwToggle').textContent = show ? 'Hide' : 'Show';
 }
 
+const BOOST_FIELDS = ['last_boost_start', 'last_boost_end', 'new_boost_start', 'new_boost_end', 'closed_dates'];
 function remember() {
   try {
     localStorage.setItem('bsg_username', $('username').value.trim());
     localStorage.setItem('bsg_stores', $('stores').value.trim());
     localStorage.setItem('bsg_boost', $('boostToggle').checked ? '1' : '');
-    localStorage.setItem('bsg_boost_last', $('boost_monday').value);
-    localStorage.setItem('bsg_boost_new', $('new_boost_monday').value);
+    for (const id of BOOST_FIELDS) localStorage.setItem('bsg_' + id, $(id).value);
   } catch (e) { /* storage unavailable, ignore */ }
 }
-
 function restore() {
   try {
     $('username').value = localStorage.getItem('bsg_username') || '';
     $('stores').value = localStorage.getItem('bsg_stores') || '';
-    $('boost_monday').value = localStorage.getItem('bsg_boost_last') || '';
-    $('new_boost_monday').value = localStorage.getItem('bsg_boost_new') || '';
-    // Once the new boost week is over, it becomes the "last boost".
-    const nb = parseISO($('new_boost_monday').value);
-    if (nb && nb < weekMonday(orderToday())) {
-      $('boost_monday').value = toISO(nb);
-      $('new_boost_monday').value = '';
-      localStorage.setItem('bsg_boost', '');
-      localStorage.setItem('bsg_boost_last', $('boost_monday').value);
-      localStorage.setItem('bsg_boost_new', '');
+    for (const id of BOOST_FIELDS) $(id).value = localStorage.getItem('bsg_' + id) || '';
+    // Carry over the single Monday saved by 2.2.x.
+    const oldLast = localStorage.getItem('bsg_boost_last');
+    if (!$('last_boost_start').value && oldLast) {
+      $('last_boost_start').value = oldLast;
+      $('last_boost_end').value = toISO(addDays(parseISO(oldLast), 6));
     }
-    restoreBoostWhen();
-    if (!document.querySelector('input[name="boostWhen"]:checked')) $('new_boost_monday').value = '';
-    $('boostToggle').checked = !!(localStorage.getItem('bsg_boost') && $('new_boost_monday').value);
+    if (!$('closed_dates').value && localStorage.getItem('bsg_closed_dates') === null) $('closed_dates').value = '11/26/2026, 12/25/2026';
+    // Once the current boost is over, it becomes the last boost.
+    const ns = parseISO($('new_boost_start').value);
+    if (ns) {
+      const ne = parseISO($('new_boost_end').value) || addDays(ns, 6);
+      if (ne < orderToday()) {
+        $('last_boost_start').value = toISO(ns);
+        $('last_boost_end').value = toISO(ne);
+        $('new_boost_start').value = '';
+        $('new_boost_end').value = '';
+        localStorage.setItem('bsg_boost', '');
+      }
+    }
+    $('boostToggle').checked = !!(localStorage.getItem('bsg_boost') && $('new_boost_start').value);
+    remember();
   } catch (e) { /* ignore */ }
   $('boostDates').style.display = $('boostToggle').checked ? 'block' : 'none';
 }
@@ -397,7 +411,6 @@ function showError(msg) {
 // ---------- init ----------
 async function init() {
   restore();
-  restoreBoostWhen();
   let cfg = {};
   try {
     cfg = await (await fetch('/api/config')).json();
@@ -419,9 +432,15 @@ async function init() {
     setAutoLabel(isAuto, cfg.auto_order_night, cfg.auto_delivery_day);
     renderPreview();
   });
-  $('boost_monday').addEventListener('change', () => { remember(); renderPreview(); });
-  for (const r of document.querySelectorAll('input[name="boostWhen"]')) {
-    r.addEventListener('change', () => { syncBoostWhen(); remember(); renderPreview(); });
+  for (const id of BOOST_FIELDS) {
+    $(id).addEventListener('change', () => {
+      // Default a new end date to a 7-day boost; she can change it.
+      if (id.endsWith('_start') && $(id).value) {
+        const endId = id.replace('_start', '_end');
+        if (!$(endId).value) $(endId).value = toISO(addDays(parseISO($(id).value), 6));
+      }
+      remember(); renderPreview();
+    });
   }
   $('generateBtn').addEventListener('click', startJob);
   $('password').addEventListener('keydown', (e) => { if (e.key === 'Enter') startJob(); });

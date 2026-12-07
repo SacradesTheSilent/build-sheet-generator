@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -282,35 +282,48 @@ def _in_week(d, monday):
     return monday is not None and monday <= d <= monday + timedelta(days=6)
 
 
-def history_day(d, mode, past_boost_monday=None, new_boost_monday=None, today=None):
+def _in_range(d, rng):
+    return bool(rng) and rng[0] <= d <= rng[1]
+
+
+def history_day(d, mode, last_boost=None, new_boost=None, today=None, closed=()):
     """Which past day supplies the numbers for day `d`, and what kind of day it is.
 
-    Normal: the same weekday last week. If that day isn't finished yet in PWR
-    (it's today or later), step back another week ("older").
-    Boost: days inside the new boost week use the matching day of the past
-    boost week (boost Monday from boost Monday, ...). Days outside it use the
-    same weekday last week, stepping back further if that would land inside
-    either boost week (so the week after a boost isn't built from boost days)."""
-    if mode == "boost" and _in_week(d, new_boost_monday):
-        return past_boost_monday + (d - new_boost_monday), "boost"
+    last_boost / new_boost are (first_day, last_day) ranges; boosts can run any
+    length (a 10-day boost is fine). `closed` days (holidays) are never used.
+
+    Boost day (inside the new boost, boost box ticked):
+      1. the same weekday earlier in this same boost, if it's already finished;
+      2. otherwise the latest matching weekday of the last boost.
+    Any other day: the same weekday last week, stepping back a week at a time
+    past days that aren't finished yet, boost days, and closed days."""
+    usable = lambda x: (today is None or x < today) and x not in closed
+    if mode == "boost" and _in_range(d, new_boost):
+        src = d - timedelta(days=7)
+        while _in_range(src, new_boost):
+            if usable(src):
+                return src, "boost"
+            src -= timedelta(days=7)
+        if last_boost:
+            src = last_boost[1] - timedelta(days=(last_boost[1].weekday() - d.weekday()) % 7)
+            while src >= last_boost[0]:
+                if usable(src):
+                    return src, "boost"
+                src -= timedelta(days=7)
     src = d - timedelta(days=7)
-    # The last boost week is always skipped, boost box ticked or not, so a week
-    # right after a boost is never built from boost numbers.
-    while ((today is not None and src >= today)
-           or _in_week(src, past_boost_monday)
-           or (mode == "boost" and _in_week(src, new_boost_monday))):
+    while (not usable(src) or _in_range(src, last_boost) or _in_range(src, new_boost)):
         src -= timedelta(days=7)
     return src, ("normal" if src == d - timedelta(days=7) else "older")
 
 
-def history_segments(window_start, window_end, mode, past_boost_monday=None, new_boost_monday=None, today=None):
+def history_segments(window_start, window_end, mode, last_boost=None, new_boost=None, today=None, closed=()):
     """Group the window's days into contiguous history ranges.
 
     Returns [{"start", "end", "kind", "covers_start", "covers_end"}, ...]."""
     segments = []
     d = window_start
     while d <= window_end:
-        src, kind = history_day(d, mode, past_boost_monday, new_boost_monday, today)
+        src, kind = history_day(d, mode, last_boost, new_boost, today, closed)
         last = segments[-1] if segments else None
         if last and last["kind"] == kind and last["end"] + timedelta(days=1) == src:
             last["end"] = src
@@ -321,18 +334,18 @@ def history_segments(window_start, window_end, mode, past_boost_monday=None, new
     return segments
 
 
-def build_plan(target_sunday, windows_cfg, mode, past_boost_monday=None, new_boost_monday=None, today=None):
+def build_plan(target_sunday, windows_cfg, mode, last_boost=None, new_boost=None, today=None, closed=()):
     """{key: {"covers": (start, end), "segments": [...]}} for each order column.
 
     `today` is the order day; history days that aren't finished by then come
-    from one week further back."""
-    if mode == "boost" and (past_boost_monday is None or new_boost_monday is None):
-        raise ValueError("Boost mode needs both boost Mondays")
+    from one week further back. Boosts are (first_day, last_day) ranges."""
+    if mode == "boost" and new_boost is None:
+        raise ValueError("Boost mode needs the boost's dates")
     plan = {}
     for key, (start, end) in get_order_windows(target_sunday, windows_cfg).items():
         plan[key] = {
             "covers": (start, end),
-            "segments": history_segments(start, end, mode, past_boost_monday, new_boost_monday, today),
+            "segments": history_segments(start, end, mode, last_boost, new_boost, today, closed),
         }
     return plan
 
@@ -344,7 +357,7 @@ def describe_segments(segments):
         if s["kind"] == "boost":
             rng = f"boost {rng}"
         elif s["kind"] == "older":
-            rng = f"{rng} (2 wks back)"
+            rng = f"{rng} (earlier wk)"
         parts.append(rng)
     return " + ".join(parts)
 
@@ -354,7 +367,7 @@ def partial_columns(plan, today):
     return [key for key in WINDOW_KEYS if any(s["end"] >= today for s in plan[key]["segments"])]
 
 
-def plan_warnings(plan, today, tonight=None, mode="normal", new_boost_monday=None):
+def plan_warnings(plan, today, tonight=None, mode="normal", new_boost=None):
     """Warnings worth showing. When tonight's order is known, only its column counts."""
     warnings = []
     keys = [tonight] if tonight else WINDOW_KEYS
@@ -367,10 +380,9 @@ def plan_warnings(plan, today, tonight=None, mode="normal", new_boost_monday=Non
     # Boost dates matter from the week before the boost through the week after it.
     first = min(plan[k]["covers"][0] for k in WINDOW_KEYS)
     last = max(plan[k]["covers"][1] for k in WINDOW_KEYS)
-    if mode == "boost" and (last < new_boost_monday - timedelta(days=7)
-                            or first > new_boost_monday + timedelta(days=13)):
+    if mode == "boost" and (last < new_boost[0] or first > new_boost[1]):
         warnings.append(
-            f"None of this week's orders fall in the boost starting {fmt_md(new_boost_monday)}. "
+            f"None of this week's orders fall in the boost ({fmt_md(new_boost[0])}-{fmt_md(new_boost[1])}). "
             f"Check the boost dates."
         )
     return warnings
@@ -758,15 +770,15 @@ def scrape_sales(page, date_start, date_end, store_number):
 BOOST_SPIKE = 0.20   # last week this far above the weeks before looks like a boost
 
 
-def boost_spike_warning(page, store_number, today, past_boost_monday, new_boost_monday):
+def boost_spike_warning(page, store_number, today, last_boost, new_boost):
     """Warn if the last 7 finished days' sales jumped like a boost nobody entered.
 
     Compares the 7 days before tonight with the same 7 days 1-3 weeks earlier
     (skipping any known boost week)."""
-    known = [m for m in (past_boost_monday, new_boost_monday) if m]
+    known = [b for b in (last_boost, new_boost) if b]
 
     def touches_boost(start):
-        return any(_in_week(start + timedelta(days=i), m) for i in range(7) for m in known)
+        return any(_in_range(start + timedelta(days=i), b) for i in range(7) for b in known)
 
     start = today - timedelta(days=7)
     if touches_boost(start):
@@ -791,8 +803,8 @@ def boost_spike_warning(page, store_number, today, past_boost_monday, new_boost_
     mid = today - timedelta(days=4)
     likely_monday = mid - timedelta(days=mid.weekday())
     return (f"Store {store_number}: sales for {fmt_md(start)}-{fmt_md(start + timedelta(days=6))} were "
-            f"{jump:.0%} above the weeks before. If that was a boost, enter {fmt_md(likely_monday)} as the "
-            f"last boost's Monday and run it again, or this order will come in heavy.")
+            f"{jump:.0%} above the weeks before. If that was a boost, enter its dates as the last boost "
+            f"(probably starting around {fmt_md(likely_monday)}) and run it again, or this order will come in heavy.")
 
 
 def combine_segments(seg_results, item_codes):
@@ -970,8 +982,8 @@ def update_state(**kwargs):
         job_state.update(kwargs)
 
 
-def run_job(username, password, store_numbers, target_sunday, mode, past_boost_monday, new_boost_monday,
-            tonight, settings):
+def run_job(username, password, store_numbers, target_sunday, mode, last_boost, new_boost,
+            tonight, settings, closed=()):
     from playwright.sync_api import sync_playwright
 
     items = settings["items"]
@@ -979,9 +991,9 @@ def run_job(username, password, store_numbers, target_sunday, mode, past_boost_m
     try:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         today = order_day()
-        plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost_monday, new_boost_monday, today)
+        plan = build_plan(target_sunday, settings["order_windows"], mode, last_boost, new_boost, today, closed)
         partial_keys = partial_columns(plan, today)
-        update_state(warnings=plan_warnings(plan, today, tonight, mode, new_boost_monday))
+        update_state(warnings=plan_warnings(plan, today, tonight, mode, new_boost))
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -995,7 +1007,7 @@ def run_job(username, password, store_numbers, target_sunday, mode, past_boost_m
                     update_state(current_store=store_num)
                     orders_data, store_errors, store_notes = {}, [], []
                     update_state(progress=f"Store {store_num}: checking last week for an unmarked boost...")
-                    spike = boost_spike_warning(page, store_num, today, past_boost_monday, new_boost_monday)
+                    spike = boost_spike_warning(page, store_num, today, last_boost, new_boost)
                     if spike:
                         with state_lock:
                             job_state["warnings"] = job_state.get("warnings", []) + [spike]
@@ -1116,8 +1128,25 @@ def _parse_iso_date(value, label):
         raise ValueError(f"{label} is not a valid date")
 
 
+def _parse_range(data, start_key, end_key, label, legacy_key=None):
+    """(first_day, last_day) from two ISO dates; a missing end means a 7-day boost."""
+    start_raw = str(data.get(start_key) or (data.get(legacy_key) if legacy_key else "") or "").strip()
+    if not start_raw:
+        return None
+    start = _parse_iso_date(start_raw, f"{label} start")
+    end_raw = str(data.get(end_key) or "").strip()
+    end = _parse_iso_date(end_raw, f"{label} end") if end_raw else start + timedelta(days=6)
+    if end < start:
+        raise ValueError(f"The {label.lower()} ends before it starts.")
+    if (end - start).days > 20:
+        raise ValueError(f"The {label.lower()} is over 3 weeks long. Check the dates.")
+    return (start, end)
+
+
 def parse_plan_inputs(data):
-    """(target_sunday, mode, past_boost_monday, new_boost_monday, tonight). Raises ValueError."""
+    """(target_sunday, mode, last_boost, new_boost, tonight, closed). Raises ValueError.
+
+    Boosts are (first_day, last_day) ranges; closed is a set of dates to skip."""
     mode = str(data.get("mode") or "normal").strip()
     if mode not in ("normal", "boost"):
         raise ValueError("Unknown mode.")
@@ -1130,33 +1159,34 @@ def parse_plan_inputs(data):
     # Tonight's order is only known when she's on the auto-picked week.
     tonight = auto_tonight if target_sunday == auto_sunday else None
 
-    past_boost = new_boost = None
-    last_raw = str(data.get("boost_monday") or "").strip()
-    if last_raw:
-        past_boost = _parse_iso_date(last_raw, "Last boost's Monday")
-        if past_boost.weekday() != 0:
-            raise ValueError(f"{fmt_mdy(past_boost)} is not a Monday. Pick the Monday the last boost started.")
+    last_boost = _parse_range(data, "last_boost_start", "last_boost_end", "Last boost", "boost_monday")
+    new_boost = None
     if mode == "boost":
-        if past_boost is None:
-            raise ValueError("Enter the Monday the last boost started.")
-        new_boost = _parse_iso_date(data.get("new_boost_monday"), "New boost's Monday")
-        if new_boost.weekday() != 0:
-            raise ValueError(f"{fmt_mdy(new_boost)} is not a Monday.")
-        if past_boost >= new_boost:
-            raise ValueError("The last boost has to start before the new boost.")
-    return target_sunday, mode, past_boost, new_boost, tonight
+        new_boost = _parse_range(data, "new_boost_start", "new_boost_end", "Current boost", "new_boost_monday")
+        if new_boost is None:
+            raise ValueError("Enter the current boost's start and end dates.")
+        if last_boost and last_boost[1] >= new_boost[0]:
+            raise ValueError("The last boost has to end before the current boost starts.")
+
+    closed = set()
+    raw = data.get("closed_dates") or []
+    if isinstance(raw, str):
+        raw = [x for x in re.split(r"[,\s]+", raw) if x]
+    for x in raw:
+        closed.add(_parse_iso_date(str(x), "Closed day"))
+    return target_sunday, mode, last_boost, new_boost, tonight, closed
 
 
 @app.route("/api/preview", methods=["POST"])
 def preview():
     data = request.get_json(silent=True) or {}
     try:
-        target_sunday, mode, past_boost, new_boost, tonight = parse_plan_inputs(data)
+        target_sunday, mode, last_boost, new_boost, tonight, closed = parse_plan_inputs(data)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     settings, _ = load_settings()
     today = order_day()
-    plan = build_plan(target_sunday, settings["order_windows"], mode, past_boost, new_boost, today)
+    plan = build_plan(target_sunday, settings["order_windows"], mode, last_boost, new_boost, today, closed)
     partial = partial_columns(plan, today)
     columns = []
     for key in WINDOW_KEYS:
@@ -1190,7 +1220,7 @@ def start_job():
         return jsonify({"error": f"Store numbers should be digits only: {', '.join(bad)}"}), 400
 
     try:
-        target_sunday, mode, past_boost, new_boost, tonight = parse_plan_inputs(data)
+        target_sunday, mode, last_boost, new_boost, tonight, closed = parse_plan_inputs(data)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -1212,7 +1242,7 @@ def start_job():
 
     threading.Thread(
         target=run_job,
-        args=(username, password, store_numbers, target_sunday, mode, past_boost, new_boost, tonight, settings),
+        args=(username, password, store_numbers, target_sunday, mode, last_boost, new_boost, tonight, settings, closed),
         daemon=True,
     ).start()
     return jsonify({"status": "started", "stores": store_numbers})
