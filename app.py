@@ -161,6 +161,7 @@ DEFAULT_SETTINGS = {
         "items: [name on sheet, PWR code, units per case, 'whole' or 'half']. "
         "Delete this file to restore defaults."
     ),
+    "rounding": "whole-cases",
     "order_windows": {
         "sunday": [2, 6],
         "tuesday": [4, 9],
@@ -169,27 +170,27 @@ DEFAULT_SETTINGS = {
     "items": [
         ["LG", "14SCRDO", 8, "whole"],
         ["MD", "12SCRDO", 11, "whole"],
-        ["SM", "10SCRDO", 1, "half"],
+        ["SM", "10SCRDO", 1, "whole"],
         ["BP", "12PANCR", 9, "whole"],
-        ["Cheese", "CHEESE", 15, "half"],
-        ["Sauce", "SAUCEBA", 6, "half"],
-        ["Pep", "PEPPERO", 25, "half"],
-        ["Prov", "PROVOLON", 15, "half"],
-        ["Philly", "PHLSTK", 6, "half"],
-        ["Grilled Chicken", "GRILCHIK", 8, "half"],
-        ["Sausage", "ITALSAU", 20, "half"],
-        ["Ham", "HAM", 10, "half"],
-        ["Onion", "ONIONS", 1, "half"],
-        ["Green Pep", "GRNPEPP", 1, "half"],
-        ["Mushroom", "MUSHROO", 5, "half"],
-        ["Spinach", "SPINACH", 1, "half"],
+        ["Cheese", "CHEESE", 15, "whole"],
+        ["Sauce", "SAUCEBA", 6, "whole"],
+        ["Pep", "PEPPERO", 25, "whole"],
+        ["Prov", "PROVOLON", 15, "whole"],
+        ["Philly", "PHLSTK", 6, "whole"],
+        ["Grilled Chicken", "GRILCHIK", 8, "whole"],
+        ["Sausage", "ITALSAU", 20, "whole"],
+        ["Ham", "HAM", 10, "whole"],
+        ["Onion", "ONIONS", 1, "whole"],
+        ["Green Pep", "GRNPEPP", 1, "whole"],
+        ["Mushroom", "MUSHROO", 5, "whole"],
+        ["Spinach", "SPINACH", 1, "whole"],
         ["12in Box", "12PIZBO", 100, "whole"],
         ["14in Box", "14PIZBO", 50, "whole"],
         ["Black Box", "12PANBO", 100, "whole"],
-        ["ALF", "ALFRED", 4, "half"],
-        ["Bacon", "BACON", 10, "half"],
-        ["Beef", "BEEF", 10, "half"],
-        ["String Cheese", "STRNGCHS", 15, "half"],
+        ["ALF", "ALFRED", 4, "whole"],
+        ["Bacon", "BACON", 10, "whole"],
+        ["Beef", "BEEF", 10, "whole"],
+        ["String Cheese", "STRNGCHS", 15, "whole"],
     ],
 }
 
@@ -257,6 +258,16 @@ def load_settings():
         raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
     except Exception as e:
         return copy.deepcopy(DEFAULT_SETTINGS), [f"settings.json could not be read ({e}); using defaults"]
+    # 2.3.1: stores order whole cases only, so saved half-case rounding becomes whole.
+    if raw.get("rounding") != "whole-cases" and isinstance(raw.get("items"), list):
+        for it in raw["items"]:
+            if isinstance(it, list) and len(it) >= 4 and it[3] == "half":
+                it[3] = "whole"
+        raw["rounding"] = "whole-cases"
+        try:
+            SETTINGS_PATH.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        except OSError:
+            pass
     settings, problems = _validate_settings(raw)
     if raw.get("order_windows") == OLD_DEFAULT_WINDOWS:
         try:
@@ -962,7 +973,7 @@ def generate_pdf(store_number, target_sunday, plan, orders_data, items, mode,
     c.setFillColor(grey)
     c.drawString(margin, fy, f"Generated {datetime.now().strftime('%m/%d/%Y %I:%M %p')}  |  Build Sheet Generator v{APP_VERSION}")
     fy += 10
-    c.drawString(margin, fy, "'--' = no trustworthy PWR number for that item/order. Build To = Ideal Usage / units per case, rounded up.")
+    c.drawString(margin, fy, "'--' = no trustworthy PWR number for that item/order. Build To = Ideal Usage / units per case, rounded up to whole cases.")
     if had_errors:
         fy += 10
         c.setFillColor(red)
