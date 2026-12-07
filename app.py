@@ -35,12 +35,13 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
 PWR_LOGIN_URL = "https://pwr.dominos.com/PWR/Login.aspx"
-PWR_REPORT_URL = "https://pwr.dominos.com/PWR/MobileJS/MobileKeys.aspx?RPT=4&RGID=2"
+PWR_BASE = "https://pwr.dominos.com/PWR"
+PWR_REPORT_URL = f"{PWR_BASE}/MobileJS/MobileKeys.aspx?RPT=4&RGID=2"
 
 GITHUB_REPO = "SacradesTheSilent/build-sheet-generator"
 
@@ -602,16 +603,29 @@ def _scope_text(page):
     return loc.first.inner_text() if loc.count() > 0 else ""
 
 
-def switch_report(page, report_id, store_number, attempts=3):
-    """Switch report + store scope; returns error string or None."""
+def switch_report(page, report_id, store_number, attempts=3, date_start=None, date_end=None):
+    """Open a report already scoped to one store (and dates, if given) via its
+    link, the same way PWR's own "Link to this report" does. Returns an error
+    string, or None when PWR shows the store."""
+    url = (f"{PWR_BASE}/MobileJS/MobileKeys.aspx?RPT={report_id}&RGID=2"
+           f"&FilterCode=sr_{store_number}&FilterDesc=Store-{store_number}")
+    if date_start and date_end:
+        url += f"&FilterDate={date_start:%Y-%m-%d}|{date_end:%Y-%m-%d}|Custom"
+    url += "&PopupMode=false"
     scope = ""
     for _ in range(attempts):
+        page.goto(url, timeout=30000)
+        wait_until_settled(page)
+        check_logged_in(page)
+        scope = _scope_text(page)
+        if store_number in scope:
+            return None
+        # Fall back to PWR's own switcher once the page is up.
         before = _body_text(page)
         page.evaluate(
             f'PwrJSSpa.ChangeReportAndFilters({report_id}, "sr_{store_number}", "Store-{store_number}", "", "")'
         )
         wait_until_settled(page, before_text=before)
-        check_logged_in(page)
         scope = _scope_text(page)
         if store_number in scope:
             return None
@@ -678,7 +692,7 @@ def scrape_order_data(page, date_start, date_end, store_number):
         wait_until_settled(page)
         check_logged_in(page)
 
-        err = switch_report(page, 4, store_number)
+        err = switch_report(page, 4, store_number, date_start=date_start, date_end=date_end)
         if err:
             result["errors"].append(err)
         if not set_custom_date_range(page, start_str, end_str):
@@ -696,7 +710,7 @@ def scrape_order_data(page, date_start, date_end, store_number):
 
     # --- Inventory variance (RPT=102) ---
     try:
-        err = switch_report(page, 102, store_number)
+        err = switch_report(page, 102, store_number, date_start=date_start, date_end=date_end)
         if err:
             result["errors"].append(err + "; Ideal Usage left blank")
             return result
@@ -730,7 +744,7 @@ def scrape_sales(page, date_start, date_end, store_number):
         page.goto(PWR_REPORT_URL, timeout=30000)
         wait_until_settled(page)
         check_logged_in(page)
-        if switch_report(page, 4, store_number):
+        if switch_report(page, 4, store_number, date_start=date_start, date_end=date_end):
             return None
         if not set_custom_date_range(page, fmt_mdy(date_start), fmt_mdy(date_end)):
             return None
