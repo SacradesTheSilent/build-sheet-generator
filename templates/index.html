@@ -112,7 +112,7 @@
       <div><input type="date" id="last_boost_start" title="First day of the last boost"></div>
       <div><input type="date" id="last_boost_end" title="Last day of the last boost"></div>
     </div>
-    <p class="hint" style="margin-top:-0.5rem">First day and last day. Always skipped when pulling "last week". Updates itself when the current boost ends.</p>
+    <p class="hint" style="margin-top:-0.5rem">First day and last day. Always left out of the 3-week average. Updates itself when the current boost ends.</p>
 
     <div id="boostDates" style="display:none">
       <label>Current / upcoming boost</label>
@@ -122,6 +122,10 @@
       </div>
       <p class="hint" style="margin-top:-0.5rem">Boosts can be any length (e.g. Mon through the next Wed). Boost days copy earlier days of this same boost when they're done, otherwise the matching day of the last boost.</p>
     </div>
+
+    <label for="holidays">Holidays (use last year's same day)</label>
+    <input type="text" id="holidays" placeholder="e.g. 10/31, 12/24, 12/31">
+    <p class="hint">Busy days that repeat every year. They copy last year's numbers for that date, adjusted for how sales are running vs last year.</p>
 
     <label for="closed_dates">Closed days to skip</label>
     <input type="text" id="closed_dates" placeholder="e.g. 11/26/2026, 12/25/2026">
@@ -195,6 +199,8 @@ function validateDates() {
   }
   const bad = parseClosed($('closed_dates').value).bad;
   if (!msg && bad.length) msg = `Closed days: couldn't read ${bad.join(', ')}. Use M/D/YYYY.`;
+  const badHol = ($('holidays').value || '').split(/[,\s]+/).filter(x => x && !/^\d{1,2}\/\d{1,2}$/.test(x));
+  if (!msg && badHol.length) msg = `Holidays: use month/day like 12/24 (couldn't read ${badHol.join(', ')}).`;
   showFieldError('boostError', msg);
   if (msg) ok = false;
   return ok;
@@ -209,6 +215,7 @@ function planInputs() {
     new_boost_start: isBoost ? ($('new_boost_start').value || null) : null,
     new_boost_end: isBoost ? ($('new_boost_end').value || null) : null,
     closed_dates: parseClosed($('closed_dates').value).dates,
+    holidays: ($('holidays').value || '').split(/[,\s]+/).filter(Boolean),
   };
 }
 
@@ -229,7 +236,7 @@ async function renderPreview() {
   box.replaceChildren();
   box.style.display = 'block';
   if (data.error) { const w = el('div', 'warn', data.error); box.appendChild(w); return; }
-  box.appendChild(el('div', null, $('boostToggle').checked ? 'Using boost + last week history:' : 'Using last week’s history:'));
+  box.appendChild(el('div', null, $('boostToggle').checked ? 'Using boost days + 3-week average:' : 'Using a 3-week average:'));
   const anyTonight = data.columns.some(c => c.tonight);
   for (const c of data.columns) {
     const line = el('div', anyTonight && !c.tonight ? 'dim' : null);
@@ -260,7 +267,7 @@ function togglePw() {
   $('pwToggle').textContent = show ? 'Hide' : 'Show';
 }
 
-const BOOST_FIELDS = ['last_boost_start', 'last_boost_end', 'new_boost_start', 'new_boost_end', 'closed_dates'];
+const BOOST_FIELDS = ['last_boost_start', 'last_boost_end', 'new_boost_start', 'new_boost_end', 'closed_dates', 'holidays'];
 function remember() {
   try {
     localStorage.setItem('bsg_username', $('username').value.trim());
@@ -281,6 +288,7 @@ function restore() {
       $('last_boost_end').value = toISO(addDays(parseISO(oldLast), 6));
     }
     if (!$('closed_dates').value && localStorage.getItem('bsg_closed_dates') === null) $('closed_dates').value = '11/26/2026, 12/25/2026';
+    if (!$('holidays').value && localStorage.getItem('bsg_holidays') === null) $('holidays').value = '10/31, 12/24, 12/31';
     // Once the current boost is over, it becomes the last boost.
     const ns = parseISO($('new_boost_start').value);
     if (ns) {
