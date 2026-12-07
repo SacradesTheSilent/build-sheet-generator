@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -906,8 +906,24 @@ def generate_pdf(store_number, target_sunday, plan, orders_data, items, mode,
         c.drawString(x + 8, y, f"Covers {fmt_md(t_start)} - {fmt_md(t_end)}")
         y -= row_height * 0.8
         c.setFillColor(red if partial else grey)
-        c.drawString(x + 8, y, f"Based on {describe_segments(plan[key]['segments'])}"
-                     + ("  (PARTIAL DATA)" if partial else ""))
+        basis = f"Based on {describe_segments(plan[key]['segments'])}" + ("  (PARTIAL DATA)" if partial else "")
+        # Wrap at the column edge so long history lists stay inside their color block.
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        max_w = section_width - 18
+        lines, cur = [], ""
+        for word in basis.split(" "):
+            trial = f"{cur} {word}".strip()
+            if stringWidth(trial, "Helvetica", 7) <= max_w or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        lines.append(cur)
+        if len(lines) > 2:
+            lines = [lines[0], lines[1] + " ..."]
+        for i, line in enumerate(lines):
+            c.drawString(x + 8, y - 8 * i, line)
+        y -= 8      # always leave room for two lines so all three columns line up
         c.setFillColor(black)
 
         y -= row_height
@@ -1161,8 +1177,12 @@ def parse_plan_inputs(data):
 
     last_boost = _parse_range(data, "last_boost_start", "last_boost_end", "Last boost", "boost_monday")
     new_boost = None
+    # A "last" boost that hasn't ended yet is really the current one: its
+    # remaining days are boost days, not days to skip.
+    if mode == "normal" and last_boost and last_boost[1] >= order_day():
+        mode, new_boost, last_boost = "boost", last_boost, None
     if mode == "boost":
-        new_boost = _parse_range(data, "new_boost_start", "new_boost_end", "Current boost", "new_boost_monday")
+        new_boost = new_boost or _parse_range(data, "new_boost_start", "new_boost_end", "Current boost", "new_boost_monday")
         if new_boost is None:
             raise ValueError("Enter the current boost's start and end dates.")
         if last_boost and last_boost[1] >= new_boost[0]:
