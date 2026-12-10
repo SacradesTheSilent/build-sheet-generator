@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
