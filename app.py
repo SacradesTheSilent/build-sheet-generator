@@ -675,9 +675,20 @@ def pwr_login(page, username, password):
     except Exception:
         page.evaluate("document.getElementById('btnLogin').click()")
     try:
-        page.wait_for_load_state("networkidle", timeout=30000)
+        page.wait_for_url(lambda u: "login.aspx" not in u.lower(), timeout=30000)
     except Exception:
         pass
+    if "login.aspx" in page.url.lower():
+        body = _body_text(page)
+        msg = ""
+        for line in body.splitlines():
+            line = line.strip()
+            if re.search(r"invalid|incorrect|locked|expired|maintenance|disabled|try again", line, re.I):
+                msg = line
+                break
+        raise PwrLoginError("PWR didn't accept that username and password"
+                            + (f" (PWR says: {msg[:160]})" if msg else "")
+                            + ". Retype them, or sign in at pwr.dominos.com to check.")
     check_logged_in(page)
 
 
