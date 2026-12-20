@@ -124,8 +124,8 @@
     </div>
 
     <label for="holidays">Holidays (use last year's same day)</label>
-    <input type="text" id="holidays" placeholder="e.g. 10/31, 12/24, 12/31">
-    <p class="hint">Busy days that repeat every year. They copy last year's numbers for that date, adjusted for how sales are running vs last year.</p>
+    <input type="text" id="holidays" placeholder="e.g. 10/31, 12/23, 12/24, 12/26, 12/31">
+    <p class="hint">Days that run busier or slower than a normal week every year. They copy last year's numbers for that date, adjusted for how sales are running vs last year.</p>
 
     <label for="closed_dates">Closed days to skip</label>
     <input type="text" id="closed_dates" placeholder="e.g. 11/26/2026, 12/25/2026">
@@ -147,6 +147,7 @@
   <div class="footer">
     Runs only on this computer. Your password is sent to PWR and nowhere else.<br>
     PDFs save to <span id="outputDir">Documents\BuildSheets</span> &middot; v{{ version }}
+    &middot; <a href="#" id="quitLink">Close app</a>
   </div>
 </div>
 
@@ -288,7 +289,10 @@ function restore() {
       $('last_boost_end').value = toISO(addDays(parseISO(oldLast), 6));
     }
     if (!$('closed_dates').value && localStorage.getItem('bsg_closed_dates') === null) $('closed_dates').value = '11/26/2026, 12/25/2026';
-    if (!$('holidays').value && localStorage.getItem('bsg_holidays') === null) $('holidays').value = '10/31, 12/24, 12/31';
+    // 2.4.2 added 12/23 and 12/26; a box still holding the old default gets the new one.
+    const HOLIDAYS = '10/31, 12/23, 12/24, 12/26, 12/31';
+    if (!$('holidays').value && localStorage.getItem('bsg_holidays') === null) $('holidays').value = HOLIDAYS;
+    if ($('holidays').value.replace(/\s+/g, '') === '10/31,12/24,12/31') $('holidays').value = HOLIDAYS;
     // Once the current boost is over, it becomes the last boost.
     const ns = parseISO($('new_boost_start').value);
     if (ns) {
@@ -351,7 +355,7 @@ async function pollStatus() {
     data = await resp.json();
     pollFailures = 0;
   } catch (e) {
-    if (++pollFailures >= 5) { clearInterval(pollTimer); showError('Lost connection to the app. Was the black window closed?'); }
+    if (++pollFailures >= 5) { clearInterval(pollTimer); showError('Lost connection to the app. Was it closed? Open Build Sheet Generator again.'); }
     return;
   }
 
@@ -417,7 +421,16 @@ function showError(msg) {
 }
 
 // ---------- init ----------
+async function quitApp(e) {
+  e.preventDefault();
+  if (!confirm('Close Build Sheet Generator? Open it again from its icon when you need it.')) return;
+  clearInterval(pollTimer);
+  try { await fetch('/api/quit', { method: 'POST' }); } catch (err) { /* already closing */ }
+  document.body.innerHTML = '<div style="text-align:center;margin-top:4rem;font-family:sans-serif">Build Sheet Generator is closed. You can close this tab.</div>';
+}
+
 async function init() {
+  $('quitLink').addEventListener('click', quitApp);
   restore();
   let cfg = {};
   try {

@@ -32,6 +32,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,          # UPX-packed exes often get flagged by antivirus on store PCs
-    console=True,       # the console window shows status; closing it stops the app
+    console=False,      # no command window; status goes to Documents\BuildSheets\app.log,
+                        # and the page's Close app link stops it
     icon=None,
 )
