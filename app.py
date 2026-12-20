@@ -6,14 +6,28 @@ sales from PWR and turns them into printable PDF build sheets.
 
 The web page is only reachable from this PC (127.0.0.1).
 """
+import os
+import sys
+
+# Updaters before 2.4.3 started the new exe inside the old exe's temp folder,
+# which is deleted when the old one exits, so files like unicodedata.pyd and
+# Playwright's node.exe vanish. Check before importing anything that needs
+# them, and restart once with a clean environment so this copy unpacks its own.
+if getattr(sys, "frozen", False) and not os.environ.get("BSG_RELAUNCHED"):
+    _mei = getattr(sys, "_MEIPASS", "")
+    if not (os.path.isdir(os.path.join(_mei, "templates"))
+            and os.path.isfile(os.path.join(_mei, "playwright", "driver", "node.exe"))):
+        import subprocess
+        _env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", BSG_RELAUNCHED="1")
+        subprocess.Popen([sys.executable], env=_env, creationflags=0x00000008)  # DETACHED_PROCESS
+        os._exit(0)
+
 import copy
 import json
 import math
-import os
 import re
 import socket
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
@@ -35,7 +49,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.4.3"
+APP_VERSION = "2.4.4"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -1524,9 +1538,13 @@ def install_chromium():
     env = get_driver_env()
     log_startup(f"  Installing to: {env.get('PLAYWRIGHT_BROWSERS_PATH', '(default)')}")
     try:
-        result = subprocess.run(cmd + ["install", "chromium"], env=env, timeout=600,
-                                stdin=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # Give the installer real output handles: with none (the windowless exe),
+        # Playwright's installer exits with code 1 right away.
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        with open(OUTPUT_DIR / "browser_install.log", "a", encoding="utf-8") as out:
+            result = subprocess.run(cmd + ["install", "chromium"], env=env, timeout=900,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode != 0:
             log_startup(f"  Install exited with code {result.returncode}")
         return result.returncode == 0
@@ -1539,9 +1557,9 @@ def ensure_playwright_browsers():
     log_startup(f"  Browser folder: {os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '(Playwright default)')}")
     if chromium_ready():
         return True
-    log_startup("  First-time setup: downloading the browser component (about 150 MB). This only happens once.")
+    log_startup("  First-time setup: downloading the browser component (about 450 MB). This only happens once.")
     if no_console():
-        show_message("First-time setup: downloading a browser component (about 150 MB). "
+        show_message("First-time setup: downloading a browser component (about 450 MB). "
                      "This only happens once. Click OK and the app will open when it's done.")
     if install_chromium() and chromium_ready():
         log_startup("  Browser component installed.")
