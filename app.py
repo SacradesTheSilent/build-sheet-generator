@@ -49,7 +49,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.4.4"
+APP_VERSION = "2.4.5"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -1297,13 +1297,18 @@ def auto_detect_target_sunday(now=None):
     The order week starts on the most recent Sunday (today on a Sunday night).
     Each column's history is the same days one week earlier; any day that
     isn't finished in PWR yet comes from two weeks back instead.
-    On non-order days, defaults to this week with no order night label.
+    On Friday and Saturday, defaults to next week (the coming Sunday's order);
+    on other non-order days, this week. No order night label on non-order days.
     Before 3 AM counts as the previous day."""
     today = order_day(now)
     # The order week starts on the most recent Sunday (today, on a Sunday).
     # History comes from the week(s) before, so nothing future is pulled.
     days_since_sun = (today.weekday() + 1) % 7  # Sun=0, Mon=1, ..., Sat=6
     target = today - timedelta(days=days_since_sun)
+    # Thursday's is the week's last order, so on Friday and Saturday the next
+    # order is the coming Sunday's (often placed a day early on Saturday).
+    if today.weekday() in (4, 5):
+        target += timedelta(days=7)
     tonight = {6: "sunday", 1: "tuesday", 3: "thursday"}.get(today.weekday())
     return target, tonight
 
