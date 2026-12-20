@@ -147,6 +147,7 @@
   <div class="footer">
     Runs only on this computer. Your password is sent to PWR and nowhere else.<br>
     PDFs save to <span id="outputDir">Documents\BuildSheets</span> &middot; v{{ version }}
+    &middot; <a href="#" id="quitLink">Close app</a>
   </div>
 </div>
 
@@ -354,7 +355,7 @@ async function pollStatus() {
     data = await resp.json();
     pollFailures = 0;
   } catch (e) {
-    if (++pollFailures >= 5) { clearInterval(pollTimer); showError('Lost connection to the app. Was the black window closed?'); }
+    if (++pollFailures >= 5) { clearInterval(pollTimer); showError('Lost connection to the app. Was it closed? Open Build Sheet Generator again.'); }
     return;
   }
 
@@ -420,7 +421,16 @@ function showError(msg) {
 }
 
 // ---------- init ----------
+async function quitApp(e) {
+  e.preventDefault();
+  if (!confirm('Close Build Sheet Generator? Open it again from its icon when you need it.')) return;
+  clearInterval(pollTimer);
+  try { await fetch('/api/quit', { method: 'POST' }); } catch (err) { /* already closing */ }
+  document.body.innerHTML = '<div style="text-align:center;margin-top:4rem;font-family:sans-serif">Build Sheet Generator is closed. You can close this tab.</div>';
+}
+
 async function init() {
+  $('quitLink').addEventListener('click', quitApp);
   restore();
   let cfg = {};
   try {

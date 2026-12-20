@@ -76,17 +76,56 @@ def check_for_update():
     return None
 
 
+def _has_console_window():
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:
+        return True
+
+
+_NO_CONSOLE = getattr(sys, "frozen", False) and not _has_console_window()
+
+
+def no_console():
+    """True when running as the windowless exe (no command window to print to or read from)."""
+    return _NO_CONSOLE
+
+
+def _message_box(text, flags):
+    try:
+        import ctypes
+        # MB_SETFOREGROUND | MB_TOPMOST so it isn't hidden behind other windows
+        return ctypes.windll.user32.MessageBoxW(None, text, "Build Sheet Generator", flags | 0x10000 | 0x40000)
+    except Exception:
+        return 0
+
+
+def show_message(text, error=False):
+    """Pop up a message (windowless exe) or print it (console)."""
+    if no_console():
+        _message_box(text, 0x10 if error else 0x40)   # MB_ICONERROR / MB_ICONINFORMATION
+    else:
+        print(f"  {text}")
+
+
+def ask_yes_no(text):
+    if no_console():
+        return _message_box(text, 0x4 | 0x20) == 6     # MB_YESNO | MB_ICONQUESTION -> IDYES
+    try:
+        answer = input(f"  {text} (Y/n): ").strip().lower()
+    except (EOFError, OSError):
+        return False
+    return not answer or answer in ("y", "yes")
+
+
 def prompt_and_update(download_url, new_version):
     """Ask user to update. If yes, download to temp, replace self, restart."""
     import tempfile
     import shutil
 
     print(f"\n  Update available: {APP_VERSION} → {new_version}")
-    try:
-        answer = input("  Install now? (Y/n): ").strip().lower()
-    except (EOFError, OSError):
-        return  # Non-interactive, skip
-    if answer and answer not in ("y", "yes"):
+    if not ask_yes_no(f"Update available: {APP_VERSION} → {new_version}. Install now?"):
         print("  Skipped. You can update later by re-launching.")
         return
 
@@ -102,7 +141,7 @@ def prompt_and_update(download_url, new_version):
                         break
                     f.write(chunk)
     except Exception as e:
-        print(f"  Download failed: {e}")
+        show_message(f"Update download failed: {e}", error=True)
         return
 
     # Replace current exe and restart
@@ -115,6 +154,7 @@ def prompt_and_update(download_url, new_version):
         shutil.move(tmp_path, current_exe)
         print(f"  Updated to {new_version}. Restarting...")
         subprocess.Popen([current_exe], creationflags=0x00000008)  # DETACHED_PROCESS
+        # The new exe restarts and finds no running copy (this one never started its server).
         sys.exit(0)
     except Exception as e:
         print(f"  Update failed: {e}")
@@ -1425,6 +1465,8 @@ def log_startup(message):
 
 def safe_pause(prompt="Press Enter to exit..."):
     """Wait for Enter only when a person is at an interactive console."""
+    if no_console():
+        return
     try:
         if sys.stdin is not None and sys.stdin.isatty():
             input(prompt)
@@ -1458,7 +1500,8 @@ def install_chromium():
     log_startup(f"  Installing to: {env.get('PLAYWRIGHT_BROWSERS_PATH', '(default)')}")
     try:
         result = subprocess.run(cmd + ["install", "chromium"], env=env, timeout=600,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode != 0:
             log_startup(f"  Install exited with code {result.returncode}")
         return result.returncode == 0
@@ -1472,11 +1515,17 @@ def ensure_playwright_browsers():
     if chromium_ready():
         return True
     log_startup("  First-time setup: downloading the browser component (about 150 MB). This only happens once.")
+    if no_console():
+        show_message("First-time setup: downloading a browser component (about 150 MB). "
+                     "This only happens once. Click OK and the app will open when it's done.")
     if install_chromium() and chromium_ready():
         log_startup("  Browser component installed.")
         return True
     log_startup("  Could not set up the browser component. Check the internet connection and run the app again.")
     log_startup(f"  Details are in {STARTUP_LOG}")
+    if no_console():
+        show_message("Could not set up the browser component. Check the internet connection and "
+                     f"run the app again.\n\nDetails are in {STARTUP_LOG}", error=True)
     return False
 
 
@@ -1497,8 +1546,35 @@ def port_free(port):
             return False
 
 
+APP_LOG = OUTPUT_DIR / "app.log"
+
+
+def redirect_output_to_log():
+    """The windowless exe has nowhere to print, so status lines go to Documents\\BuildSheets\\app.log."""
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        if APP_LOG.exists() and APP_LOG.stat().st_size > 1_000_000:
+            APP_LOG.unlink()
+        f = open(APP_LOG, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = f
+    except OSError:
+        pass
+    # Don't log every page request (the old command window filled up with these).
+    import logging
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+
+@app.route("/api/quit", methods=["POST"])
+def quit_app():
+    """Stop the app (the windowless exe has no window to close)."""
+    threading.Timer(0.5, lambda: os._exit(0)).start()
+    return jsonify({"ok": True})
+
+
 def main():
     port = int(os.environ.get("PORT", DEFAULT_PORT))
+    if no_console():
+        redirect_output_to_log()
     print("=" * 50)
     print(f"  Build Sheet Generator v{APP_VERSION}")
     print("=" * 50)
@@ -1527,7 +1603,7 @@ def main():
     url = f"http://{HOST}:{port}"
     print(f"  Opening in your browser. If it doesn't open, go to: {url}")
     print(f"  PDFs are saved to: {OUTPUT_DIR}")
-    print("  Close this window to stop the app.")
+    print("  Use Close app at the bottom of the page to stop the app." if no_console() else "  Close this window to stop the app.")
     print("=" * 50)
     threading.Timer(1.5, webbrowser.open, args=[url]).start()
     app.run(host=HOST, port=port, debug=False)
