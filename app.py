@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -337,7 +337,7 @@ def _is_holiday(d, holidays):
 def history_sources(d, mode, last_boost=None, new_boost=None, today=None, closed=(), holidays=(), weeks=AVG_WEEKS):
     """Past days that supply day `d`'s numbers: [(day, kind, weight), ...]; weights add to 1.
 
-    Holiday (e.g. 10/31, 12/24, 12/31): the same date last year, scaled later by
+    Holiday (e.g. 10/31, 12/23, 12/24, 12/26, 12/31): the same date last year, scaled later by
     how this year's sales compare to last year's.
     Boost day: one matching boost day (see history_day).
     Any other day: the average of the same weekday over the last `weeks` usable
@@ -1269,7 +1269,9 @@ def _parse_range(data, start_key, end_key, label, legacy_key=None):
     return (start, end)
 
 
-DEFAULT_HOLIDAYS = ["10/31", "12/24", "12/31"]
+# 12/23 and 12/26 added after Team Silver 2025: 12/23 ran +48% vs a normal
+# weekday and 12/26 ran -21%, so the weekly average misses both.
+DEFAULT_HOLIDAYS = ["10/31", "12/23", "12/24", "12/26", "12/31"]
 
 
 def parse_plan_inputs(data):
