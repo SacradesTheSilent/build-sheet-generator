@@ -35,7 +35,7 @@ if getattr(sys, "frozen", False):
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "BuildSheetGenerator"
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.4.3"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 
@@ -119,6 +119,28 @@ def ask_yes_no(text):
     return not answer or answer in ("y", "yes")
 
 
+def relaunch_self(exe=None):
+    """Start a fresh copy of the exe and leave.
+
+    PYINSTALLER_RESET_ENVIRONMENT makes the new copy unpack its own files. Without
+    it, it reuses this copy's temp folder, which is deleted when this one exits,
+    and Playwright's Node.js goes missing (the 2.4.2 "does not include Node.js" crash)."""
+    env = os.environ.copy()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    env["BSG_RELAUNCHED"] = "1"
+    subprocess.Popen([exe or sys.executable], env=env, creationflags=0x00000008)  # DETACHED_PROCESS
+    sys.exit(0)
+
+
+def bundled_files_missing():
+    """True when this exe's unpacked files are gone (it was started by an older
+    updater and borrowed that copy's temp folder)."""
+    if not getattr(sys, "frozen", False):
+        return False
+    base = Path(getattr(sys, "_MEIPASS", ""))
+    return not (base / "playwright" / "driver" / "node.exe").is_file() or not (base / "templates").is_dir()
+
+
 def prompt_and_update(download_url, new_version):
     """Ask user to update. If yes, download to temp, replace self, restart."""
     import tempfile
@@ -153,8 +175,7 @@ def prompt_and_update(download_url, new_version):
         os.rename(current_exe, backup)
         shutil.move(tmp_path, current_exe)
         print(f"  Updated to {new_version}. Restarting...")
-        subprocess.Popen([current_exe], creationflags=0x00000008)  # DETACHED_PROCESS
-        # The new exe restarts and finds no running copy (this one never started its server).
+        relaunch_self(current_exe)
         sys.exit(0)
     except Exception as e:
         print(f"  Update failed: {e}")
@@ -1494,7 +1515,11 @@ def install_chromium():
     (sys.executable is this exe when frozen, so 'python -m playwright' can't be used.)"""
     from playwright._impl._driver import compute_driver_executable, get_driver_env
 
-    driver = compute_driver_executable()
+    try:
+        driver = compute_driver_executable()
+    except Exception as e:
+        log_startup(f"  Playwright driver not found: {e}")
+        return False
     cmd = list(driver) if isinstance(driver, (tuple, list)) else [str(driver)]
     env = get_driver_env()
     log_startup(f"  Installing to: {env.get('PLAYWRIGHT_BROWSERS_PATH', '(default)')}")
@@ -1575,6 +1600,12 @@ def main():
     port = int(os.environ.get("PORT", DEFAULT_PORT))
     if no_console():
         redirect_output_to_log()
+    if bundled_files_missing():
+        if not os.environ.get("BSG_RELAUNCHED"):
+            log_startup("  Unpacked files missing (started by the updater); restarting fresh.")
+            relaunch_self()
+        show_message("Build Sheet Generator couldn't unpack its files. Close it and open it again.", error=True)
+        sys.exit(1)
     print("=" * 50)
     print(f"  Build Sheet Generator v{APP_VERSION}")
     print("=" * 50)
